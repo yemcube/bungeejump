@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="m" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2EE6C5"/><stop offset=".55" stop-color="#1FA2F2"/><stop offset="1" stop-color="#5B3FE8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#F4F6FA"/>
+  <rect x="9" y="9" width="238" height="238" rx="55" fill="none" stroke="#C7CFDA" stroke-width="3"/>
+  <!-- anchor -->
+  <rect x="94" y="28" width="68" height="18" rx="9" fill="#2B2F45"/>
+  <!-- bungee coil cable -->
+  <path d="M128 44 V52 L98 66 L158 84 L98 102 L128 114"
+        fill="none" stroke="#5B3FE8" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- mic capsule = the jumper -->
+  <rect x="90" y="112" width="76" height="116" rx="38" fill="url(#m)"/>
+  <!-- voice -->
+  <g fill="none" stroke="#1FA2F2" stroke-width="15" stroke-linecap="round">
+    <path d="M62 140 A52 52 0 0 0 62 208"/>
+    <path d="M194 140 A52 52 0 0 1 194 208"/>
+  </g>
+</svg>

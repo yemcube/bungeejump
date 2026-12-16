@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>bungeejump · Direction 2 · Console</title>
+<script>// The logo as a live visualiser: drop, then rebounds whose height follows the voice level.
+function wavePath(w, h, amp, phase, mode) {
+  // geometry from the logo (256 grid): drop x=44, baseline 118, radii 40/26/16, dot r15; scaled to w x h box
+  const s = Math.min(w / 200, h / 150), ox = (w - 190 * s) / 2 - 32 * s, oy = (h - 142 * s) / 2 - 28 * s;
+  const X = x => ox + x * s, Y = y => oy + y * s;
+  const k = i => {
+    if (mode === 'idle') return 1;
+    if (mode === 'travel') return 0.55 + 0.45 * Math.sin(phase * 6 - i * 1.3);
+    return Math.max(0.25, Math.min(1.25, amp * (1 - i * 0.12) + 0.2 * Math.sin(phase * 9 + i)));
+  };
+  const r = [40, 26, 16], base = 118;
+  let d = `M${X(44)} ${Y(40)} V${Y(base)}`;
+  let x = 44, dir = [0, 1, 0];
+  r.forEach((ri, i) => { d += ` A${ri * s} ${ri * s * k(i)} 0 0 ${dir[i]} ${X(x + 2 * ri)} ${Y(base)}`; x += 2 * ri; });
+  return { d, dot: [X(208), Y(base)], s };
+}
+function mountWaves() {
+  document.querySelectorAll('svg[data-wave]').forEach(svg => {
+    const w = +svg.getAttribute('width'), h = +svg.getAttribute('height');
+    const mode = svg.dataset.wave, col = svg.dataset.color || 'currentColor', sw = +(svg.dataset.stroke || 24);
+    svg.innerHTML = `<path fill="none" stroke="${col}" stroke-linecap="round" stroke-linejoin="round"/><circle fill="${col}"/>`;
+    const p = svg.querySelector('path'), c = svg.querySelector('circle');
+    const t0 = performance.now();
+    function frame(t) {
+      const ph = (t - t0) / 1000, amp = 0.55 + 0.45 * Math.abs(Math.sin(ph * 2.3) * Math.sin(ph * 5.1 + 1));
+      const g = wavePath(w, h, amp, ph, mode);
+      p.setAttribute('d', g.d); p.setAttribute('stroke-width', sw * g.s);
+      c.setAttribute('cx', g.dot[0]); c.setAttribute('cy', g.dot[1]); c.setAttribute('r', 15 * g.s * (sw / 24));
+      if (mode !== 'idle') requestAnimationFrame(frame);
+    }
+    frame(t0 + 700);
+  });
+}
+addEventListener('DOMContentLoaded', mountWaves);
+</script>
+<style>
+:root{
+  --ground:#0A0F0E; --raise:#0F1715; --line:#1A2522; --line2:#253330;
+  --ink:#DDE7E3; --muted:#7F918B; --faint:#53645F;
+  --teal:#38D6BE; --amber:#F2B33D; --red:#F0705E;
+  --ease:cubic-bezier(.2,.8,.2,1);
+  --sans:"Instrument Sans", sans-serif; --mono:"Cascadia Mono", Consolas, monospace;
+}
+*{box-sizing:border-box;margin:0}
+body{background:#2a2e2d;font-family:var(--mono);color:var(--ink);padding:36px 40px;width:1440px}
+.board-title{font:600 13px var(--mono);color:#9fb1ab;letter-spacing:.02em;margin-bottom:6px}
+.board-sub{font:400 15px var(--sans);color:#c9d4d0;margin-bottom:26px;max-width:860px}
+.stage{display:flex;gap:40px;align-items:flex-start}
+.win{width:900px;height:640px;background:var(--ground);border-radius:6px;border:1px solid #24312d;box-shadow:0 30px 70px rgba(0,0,0,.45);overflow:hidden;display:grid;grid-template-columns:190px 1fr;grid-template-rows:40px 1fr 30px}
+.top{grid-column:1/3;display:flex;align-items:center;border-bottom:1px solid var(--line);padding-left:14px;gap:10px;font:600 13px var(--sans)}
+.tile{width:18px;height:18px;border-radius:4px;background:var(--teal);display:grid;place-items:center}
+.top .path{font:400 12px var(--mono);color:var(--faint);margin-left:8px}
+.caps{margin-left:auto;display:flex;height:100%} .caps span{width:46px;display:grid;place-items:center;color:var(--muted)}
+.side{border-right:1px solid var(--line);padding:16px 0;font-size:12.5px}
+.side a{display:flex;gap:10px;padding:7px 16px;color:var(--muted);transition:color .15s var(--ease),background .15s var(--ease)}
+.side a:hover{color:var(--ink);background:rgba(255,255,255,.03)}
+.side a.on{color:var(--ink);background:var(--raise);box-shadow:inset 2px 0 0 var(--teal)}
+.side a i{font-style:normal;color:var(--faint)}
+.side .sep{height:1px;background:var(--line);margin:14px 16px}
+.side .kv{padding:3px 16px;color:var(--faint);display:flex;justify-content:space-between}
+.side .kv b{color:var(--ink);font-weight:400}
+.log{padding:18px 22px;font-size:13px;line-height:1.75;overflow:hidden;display:flex;flex-direction:column}
+.e{display:grid;grid-template-columns:76px 48px 1fr auto;gap:0 12px}
+.e .t{color:var(--faint)} .e .k{color:var(--muted)} .e .v{color:var(--ink)} .e .n{color:var(--faint);text-align:right}
+.e .k.you{color:var(--teal)} .gap{height:12px}
+.ok{color:var(--teal)} .bad{color:var(--red)} .am{color:var(--amber)}
+.cur{display:inline-block;width:8px;height:15px;background:var(--teal);vertical-align:-2px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.prompt{margin-top:auto;border-top:1px solid var(--line);padding-top:12px;display:flex;align-items:center;gap:12px;color:var(--faint)}
+.prompt .ps{color:var(--teal)}
+.status{grid-column:1/3;border-top:1px solid var(--line);display:flex;align-items:center;gap:18px;padding:0 14px;font-size:11.5px;color:var(--muted);background:var(--raise)}
+.status .live{color:var(--teal);display:flex;align-items:center;gap:8px}
+.status .r{margin-left:auto}
+.bars{display:flex;flex-direction:column;gap:22px;padding-top:6px}
+.bars h4{font:600 12px var(--mono);color:#9fb1ab;margin-bottom:8px}
+.bar{height:40px;border-radius:8px;background:var(--ground);border:1px solid #243230;box-shadow:0 10px 28px rgba(0,0,0,.35);display:inline-flex;align-items:center;padding:0 6px 0 12px;gap:12px;font:400 13px var(--mono)}
+.tag{font:600 11px var(--mono);padding:3px 7px;border-radius:4px;letter-spacing:.03em}
+.tag.l{background:rgba(56,214,190,.12);color:var(--teal)} .tag.w{background:rgba(242,179,61,.12);color:var(--amber)} .tag.d{background:rgba(56,214,190,.12);color:var(--teal)}
+.key{border:1px solid var(--line2);border-radius:5px;padding:3px 8px;color:var(--ink);font-size:12px;transition:transform .15s var(--ease)}
+.key:hover{transform:translateY(-1px)} .key.y{background:var(--teal);color:#0A0F0E;border-color:var(--teal)}
+.note{font:400 13px var(--sans);color:#aebbb7;max-width:440px;line-height:1.5;margin-top:10px}
+</style></head><body>
+<div class="board-title">DIRECTION 2 · CONSOLE</div>
+<div class="board-sub">For power users. Everything is a log you can read: what you said, how it was routed, every step, time and cost. Monospace and hairlines, one teal accent, a status line like a terminal.</div>
+<div class="stage">
+<div class="win">
+  <div class="top"><div class="tile"><svg data-wave="idle" width="14" height="12" data-color="#0A0F0E" data-stroke="30"></svg></div>bungeejump<span class="path">~ / now</span>
+    <div class="caps"><span><svg width="10" height="10"><path d="M0 5.5h10" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor"/></svg></span></div></div>
+  <div class="side">
+    <a class="on"><i>1</i>now</a><a><i>2</i>history</a><a><i>3</i>usage</a><a><i>4</i>settings</a>
+    <div class="sep"></div>
+    <div class="kv">today <b>50 req</b></div><div class="kv">cost <b>$0.03</b></div><div class="kv">no-AI <b>64%</b></div><div class="kv">median <b>0.3 s</b></div>
+  </div>
+  <div class="log">
+    <div class="e"><span class="t">21:04:12</span><span class="k you">you</span><span class="v">open gmail and chrome</span><span class="n"></span></div>
+    <div class="e"><span class="t"></span><span class="k">route</span><span class="v">website → Chrome, no AI</span><span class="n">12 ms</span></div>
+    <div class="e"><span class="t"></span><span class="k">done</span><span class="v"><span class="ok">✓</span> mail.google.com is open</span><span class="n">0.2 s</span></div>
+    <div class="gap"></div>
+    <div class="e"><span class="t">21:05:40</span><span class="k you">you</span><span class="v">draft an email to ravi about tomorrow’s demo</span><span class="n"></span></div>
+    <div class="e"><span class="t"></span><span class="k">plan</span><span class="v">haiku 5.5 · 3 steps</span><span class="n">$0.0004</span></div>
+    <div class="e"><span class="t"></span><span class="k">step</span><span class="v">open Gmail compose</span><span class="n ok">✓ 0.4 s</span></div>
+    <div class="e"><span class="t"></span><span class="k">step</span><span class="v">fill “To: Ravi”, subject</span><span class="n ok">✓ 0.6 s</span></div>
+    <div class="e"><span class="t"></span><span class="k">step</span><span class="v am">writing the body… <span class="cur"></span></span><span class="n">1.1 s</span></div>
+    <div class="gap"></div>
+    <div class="e"><span class="t">20:47:03</span><span class="k you">you</span><span class="v">open jim</span><span class="n"></span></div>
+    <div class="e"><span class="t"></span><span class="k">ask</span><span class="v">did you mean Gmail? <span class="bad">no</span></span><span class="n">not run</span></div>
+    <div class="prompt"><span class="ps">›</span><span>type a command, or just talk</span><span style="margin-left:auto" class="key">Enter</span></div>
+  </div>
+  <div class="status"><span class="live"><svg data-wave="live" width="24" height="16" data-color="#38D6BE" data-stroke="34"></svg>LISTENING</span><span>mic Realtek</span><span>whisper turbo · GPU</span><span class="r">Ctrl+Alt+Space pause · Esc stop</span></div>
+</div>
+<div class="bars">
+  <div><h4>BAR · LISTENING</h4><div class="bar"><span class="tag l">LISTEN</span><span>open gmail in chr<span class="cur"></span></span></div></div>
+  <div><h4>BAR · WORKING</h4><div class="bar"><span class="tag w">STEP 2/3</span><span>fill “To: Ravi”</span><span style="color:var(--faint)">0.6 s</span><span class="key">Esc</span></div></div>
+  <div><h4>BAR · ASKING</h4><div class="bar"><span class="tag w">ASK</span><span>did you mean Gmail?</span><span class="key y">Y</span><span class="key">N</span></div></div>
+  <div><h4>BAR · DONE</h4><div class="bar"><span class="tag d">DONE</span><span>mail.google.com open</span><span style="color:var(--faint)">0.2 s · no AI</span></div></div>
+  <div class="note">Squared, small radius, tags instead of icons. It reads like a status line: you always see which step it is on.</div>
+</div>
+</div>
+</body></html>

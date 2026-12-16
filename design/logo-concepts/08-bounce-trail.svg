@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="d" x1="40" y1="0" x2="220" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#20C9AE"/><stop offset=".5" stop-color="#1F8CF2"/><stop offset="1" stop-color="#5B3FE8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#F4F6FA"/>
+  <rect x="9" y="9" width="238" height="238" rx="55" fill="none" stroke="#C7CFDA" stroke-width="3"/>
+  <rect x="30" y="44" width="44" height="14" rx="7" fill="#2B2F45"/>
+  <!-- the jumper's drop-and-rebound, sampled like audio -->
+  <g fill="url(#d)">
+    <circle cx="54" cy="80" r="13"/>
+    <circle cx="66" cy="130" r="16"/>
+    <circle cx="92" cy="176" r="19"/>
+    <circle cx="136" cy="196" r="22"/>
+    <circle cx="190" cy="144" r="34"/>
+  </g>
+</svg>

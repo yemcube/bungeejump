@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8A5CFF"/><stop offset="1" stop-color="#4527C9"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#g)"/>
+  <!-- cord from the top edge -->
+  <rect x="120" y="8" width="16" height="86" fill="#fff"/>
+  <circle cx="128" cy="90" r="13" fill="#FFB547"/>
+  <!-- speech bubble = the jumper -->
+  <path d="M96 100 H160 A40 40 0 0 1 200 140 V156 A40 40 0 0 1 160 196 H112 L76 226 L84 192 A40 40 0 0 1 56 156 V140 A40 40 0 0 1 96 100 Z" fill="#fff"/>
+  <g fill="#4527C9">
+    <rect x="90" y="132" width="18" height="36" rx="9"/>
+    <rect x="119" y="118" width="18" height="64" rx="9"/>
+    <rect x="148" y="132" width="18" height="36" rx="9"/>
+  </g>
+</svg>

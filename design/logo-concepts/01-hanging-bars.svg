@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2EE6C5"/><stop offset=".5" stop-color="#1FA2F2"/><stop offset="1" stop-color="#5B3FE8"/>
+    </linearGradient>
+    <radialGradient id="hl" cx=".22" cy=".12" r=".75">
+      <stop offset="0" stop-color="#fff" stop-opacity=".25"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#g)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#hl)"/>
+  <g fill="#fff">
+    <!-- the bridge -->
+    <rect x="36" y="44" width="184" height="20" rx="10"/>
+    <!-- waveform bars hanging like cords; bottoms trace the catenary -->
+    <rect x="44" y="54" width="24" height="68" rx="12"/>
+    <rect x="80" y="54" width="24" height="106" rx="12"/>
+    <rect x="152" y="54" width="24" height="106" rx="12"/>
+    <rect x="188" y="54" width="24" height="68" rx="12"/>
+    <!-- centre: the bungee cord and the jumper -->
+    <rect x="120" y="54" width="16" height="130" rx="8"/>
+    <circle cx="128" cy="194" r="26"/>
+  </g>
+</svg>

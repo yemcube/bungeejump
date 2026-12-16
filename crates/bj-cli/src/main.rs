@@ -1,0 +1,312 @@
+//! bj — bungeejump command line.
+//!
+//!   bj digest [--title SUBSTR] [--delay MS]     print the Screen Digest of a window
+//!   bj run PROGRAM.jsonl [--title SUBSTR] [--yes] [--intent "..."]   (--intent: treat as planner output)
+//!   bj "intent ..." [--yes] [--quiet] [--no-reflex]   plan and act (Esc aborts)
+//!       [--guide]       point at each target on screen instead of clicking (you do it)
+//!       [--dry-run]     plan and show the steps, touch nothing
+//!       [--background]  never take the mouse, keyboard or foreground (accessibility actions only)
+//!       [--show]        outline each target on screen just before acting on it
+//!       [--takeover]    stop when you type or click yourself
+//!   bj plan "intent" [--title T]                 dry run: print the program
+//!   bj mcp                                       MCP server on stdio (confirmations via a native dialog)
+//!   bj bench [ARGS]                              run the benchmark and write the report
+//!   bj memory [list|clear]                       show or clear run memory
+//!   bj listen [--mic NAME] [--model PATH] [--wake] [--cpu] [--no-speak]   hands-free voice (just talk; --wake: only "Bungee, ...")
+//!   bj listen --mics                             list microphones
+//!   bj listen --file SPEECH.wav [--dry]          transcribe a recording (and run it unless --dry)
+
+use anyhow::{anyhow, bail, Result};
+use bj_exec::{Executor, Options, Outcome};
+use bj_platform::{Platform, WindowInfo};
+use std::io::{BufRead, Write};
+use std::time::{Duration, Instant};
+
+mod listen;
+mod mcp;
+
+fn main() {
+    let _ = T_SUBMIT.set(Instant::now());
+    if let Err(e) = real_main() {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+/// When the intent was submitted: process start, for time-to-first-action.
+static T_SUBMIT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Watchdog (review C8): a run that outlives its budget is stopped hard, whatever it is stuck on.
+fn watchdog(budget: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(budget + Duration::from_secs(15));
+        eprintln!("error: watchdog: the run exceeded its time budget; stopping the process");
+        std::process::exit(3);
+    });
+}
+
+fn repo_root() -> std::path::PathBuf {
+    if let Ok(h) = std::env::var("BJ_HOME") {
+        return h.into();
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    for a in exe.ancestors() {
+        if a.join("bench").join("suite").is_dir() {
+            return a.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_default()
+}
+
+fn flag(args: &mut Vec<String>, name: &str) -> bool {
+    if let Some(i) = args.iter().position(|a| a == name) {
+        args.remove(i);
+        true
+    } else {
+        false
+    }
+}
+
+fn opt(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    args.remove(i);
+    (i < args.len()).then(|| args.remove(i))
+}
+
+fn platform() -> Result<Box<dyn Platform>> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(bj_platform::win::WinPlatform::new()?))
+    }
+    #[cfg(not(windows))]
+    {
+        bail!("this build has no backend for this OS yet")
+    }
+}
+
+fn pick_window(p: &mut dyn Platform, title: Option<&str>) -> Result<WindowInfo> {
+    match title {
+        Some(t) => {
+            let tl = t.to_lowercase();
+            p.windows()?.into_iter().find(|w| w.title.to_lowercase().contains(&tl))
+                .ok_or_else(|| anyhow!("no window title contains {t:?}"))
+        }
+        None => p.target_window(),
+    }
+}
+
+fn confirm_on_console() -> bj_exec::ConfirmFn {
+    Box::new(|reason: &str| {
+        eprint!("\n  CONFIRM: {reason}? [y/N] ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).is_err() {
+            return false;
+        }
+        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+    })
+}
+
+const USAGE: &str = "bungeejump CLI
+
+  bj \"open gmail in chrome\"     do it (simple commands run without the AI)
+  bj parse \"…\"                  show how a command would be handled, do nothing
+  bj listen [--wake] [--file X.wav] [--dry] [--mic NAME] [--cpu]   voice mode
+  bj listen --mics                list microphones
+  bj digest [--title T]           print what the AI sees on screen
+  bj run PROGRAM.jsonl            run saved steps
+  bj mcp                          MCP server (stdio)
+
+  --dry-run  show the plan only    --guide  point, don't click    --yes  approve risky steps
+  --background  never take mouse/keyboard    --title T  target window    --quiet";
+
+fn real_main() -> Result<()> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let yes = flag(&mut args, "--yes");
+    let quiet = flag(&mut args, "--quiet");
+    let no_reflex = flag(&mut args, "--no-reflex");
+    let as_intent = opt(&mut args, "--intent");
+    let title = opt(&mut args, "--title");
+    let delay = opt(&mut args, "--delay").and_then(|d| d.parse::<u64>().ok());
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        eprintln!("{USAGE}");
+        return Ok(());
+    }
+    if args[0] == "parse" {
+        // How a command would be handled, without doing anything.
+        let intent = args[1..].join(" ");
+        let mut p = platform()?;
+        match bj_exec::reflex::parse(&intent) {
+            Some(bj_exec::reflex::Reflex::Open(name)) => {
+                let route = bj_exec::route_open(p.as_mut(), &name);
+                println!("open {name:?} -> {route:?}");
+            }
+            Some(r) => println!("simple command (no AI): {r:?}"),
+            None => println!("AI planner"),
+        }
+        return Ok(());
+    }
+    if let Some(ms) = delay {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    match args[0].as_str() {
+        "bench" => {
+            let root = repo_root();
+            let py = root.join("bench").join("planner").join(".venv").join("Scripts").join("python.exe");
+            let py = if py.exists() { py } else { "python".into() };
+            let st = std::process::Command::new(py)
+                .arg(root.join("bench").join("bench.py"))
+                .args(&args[1..])
+                .env("BJ_HOME", &root)
+                .status()?;
+            std::process::exit(st.code().unwrap_or(1));
+        }
+        "memory" => {
+            let mut m = bj_exec::memory::Memory::open();
+            match args.get(1).map(String::as_str) {
+                Some("clear") => {
+                    m.clear()?;
+                    eprintln!("run memory cleared");
+                }
+                _ => print!("{}", m.dump()),
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    if args[0] == "listen" && flag(&mut args, "--mics") {
+        for m in bj_voice::input_devices() {
+            println!("{m}");
+        }
+        return Ok(());
+    }
+    let mut p = platform()?;
+    let mode = if flag(&mut args, "--guide") {
+        bj_exec::Mode::Guide
+    } else if flag(&mut args, "--dry-run") {
+        bj_exec::Mode::DryRun
+    } else {
+        bj_exec::Mode::Act
+    };
+    let background = flag(&mut args, "--background");
+    let show_targets = flag(&mut args, "--show");
+    if flag(&mut args, "--takeover") {
+        #[cfg(windows)]
+        bj_platform::win::kill::set_takeover(true);
+    }
+    let opts = Options { yes, verbose: !quiet, mode, background, show_targets, ..Default::default() };
+    if args[0] == "listen" {
+        let la = listen::ListenArgs {
+            model: opt(&mut args, "--model"),
+            mic: opt(&mut args, "--mic").or_else(|| std::env::var("BJ_MIC").ok()),
+            file: opt(&mut args, "--file"),
+            dry: flag(&mut args, "--dry"),
+            quiet_voice: flag(&mut args, "--no-speak"),
+            // Just talk by default; --wake requires "Bungee, ..." first (--always is the old spelling of the default).
+            always: { let _ = flag(&mut args, "--always"); !flag(&mut args, "--wake") },
+            cpu: flag(&mut args, "--cpu"),
+        };
+        return listen::run(p.as_mut(), la);
+    }
+
+    match args[0].as_str() {
+        "mcp" => return mcp::serve(p.as_mut()),
+        "digest" => {
+            let w = pick_window(p.as_mut(), title.as_deref())?;
+            let t0 = Instant::now();
+            let snap = p.snapshot(&w)?;
+            let others: Vec<WindowInfo> = p.windows()?.into_iter().filter(|o| o.handle != w.handle).collect();
+            let d = bj_world::render(&snap, &others);
+            println!("{}", d.text);
+            eprintln!("[{} nodes -> {} lines, snapshot {:.1} ms, total {:.1} ms]",
+                snap.nodes.len(), d.ids.len(), snap.took.as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
+        }
+        "run" => {
+            let path = args.get(1).ok_or_else(|| anyhow!("bj run PROGRAM.jsonl"))?;
+            let text = std::fs::read_to_string(path)?;
+            let w = pick_window(p.as_mut(), title.as_deref())?;
+            p.activate(&w)?;
+            let mut ex = Executor::new(p.as_mut(), opts, confirm_on_console());
+            if let Some(i) = &as_intent {
+                ex.set_intent(i);
+            }
+            ex.observe(&w)?;
+            let t0 = Instant::now();
+            let fin = ex.run_lines(text.lines().map(String::from))?;
+            eprintln!("[program finished in {:.0} ms, final: {fin:?}]", t0.elapsed().as_secs_f64() * 1e3);
+            if let Some(path) = &ex.trace.path {
+                eprintln!("[trace {}]", path.display());
+            }
+        }
+        "plan" => {
+            // Dry run: print the program the planner would execute; nothing is performed.
+            let intent = args[1..].join(" ");
+            let w = pick_window(p.as_mut(), title.as_deref())?;
+            let mut ex = Executor::new(p.as_mut(), opts, confirm_on_console());
+            let screen = ex.observe(&w)?;
+            let planner = bj_brain::planner_from_env()?;
+            let req = bj_brain::PlanRequest { intent, progress: vec![], screen, memory: vec![], think: flag(&mut args, "--think"), image: None };
+            let (tx, rx) = std::sync::mpsc::channel();
+            planner.plan(&req, tx);
+            for ev in rx {
+                match ev {
+                    bj_brain::PlanEvent::Line(l) => println!("{l}"),
+                    bj_brain::PlanEvent::Finished(s) => eprintln!(
+                        "[first line {:.0} ms, total {:.0} ms, in {} + cache_read {} + cache_write {}, out {}]",
+                        s.first_line.unwrap_or_default().as_secs_f64() * 1e3, s.total.as_secs_f64() * 1e3,
+                        s.input_tokens, s.cache_read, s.cache_write, s.output_tokens),
+                    bj_brain::PlanEvent::Failed(e) => bail!("planner failed: {e}"),
+                }
+            }
+        }
+        _ => {
+            let intent = args.join(" ");
+            watchdog(opts.max_time);
+            if !no_reflex {
+                if let Some(r) = bj_exec::reflex::parse(&intent) {
+                    let start = match title.as_deref() {
+                        Some(t) => Some(pick_window(p.as_mut(), Some(t))?),
+                        None => None,
+                    };
+                    let t_submit = *T_SUBMIT.get().unwrap();
+                    let mut ex = Executor::new(p.as_mut(), opts, confirm_on_console());
+                    let out = ex.run_reflex(&r, &intent, start, t_submit)?;
+                    let ms = t_submit.elapsed().as_secs_f64() * 1e3;
+                    if let Some(path) = &ex.trace.path {
+                        eprintln!("[trace {}]", path.display());
+                    }
+                    return match out {
+                        Outcome::Done => {
+                            eprintln!("DONE in {ms:.0} ms (reflex, no model call)");
+                            Ok(())
+                        }
+                        Outcome::Killed => bail!("KILLED by user"),
+                        Outcome::Failed(r) | Outcome::Asked(r) => bail!("FAILED after {ms:.0} ms: {r}"),
+                    };
+                }
+            }
+            let planner = bj_brain::planner_from_env()?;
+            let warm = planner.clone();
+            std::thread::spawn(move || warm.warm());
+            let start = match title.as_deref() {
+                Some(t) => Some(pick_window(p.as_mut(), Some(t))?),
+                None => None,
+            };
+            let mut ex = Executor::new(p.as_mut(), opts, confirm_on_console());
+            ex.t_submit = *T_SUBMIT.get().unwrap();
+            let t0 = Instant::now();
+            let out = ex.run_intent(planner, &intent, start)?;
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if let Some(path) = &ex.trace.path {
+                eprintln!("[trace {}]", path.display());
+            }
+            match out {
+                Outcome::Done => eprintln!("DONE in {ms:.0} ms"),
+                Outcome::Asked(q) => eprintln!("QUESTION: {q}"),
+                Outcome::Failed(r) => bail!("FAILED after {ms:.0} ms: {r}"),
+                Outcome::Killed => bail!("KILLED by user"),
+            }
+        }
+    }
+    Ok(())
+}

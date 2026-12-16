@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>bungeejump – logo concepts</title>
+<style>
+  :root { --bg:#121417; --card:#1A1D22; --line:#2A2F36; --ink:#E7EAEE; --muted:#8C95A1; --teal:rgb(56,214,190); }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 "Segoe UI", system-ui, sans-serif; padding:28px 32px; }
+  h1 { font-size:22px; margin:0 0 4px; font-weight:600; }
+  h1 span { color:var(--teal); }
+  .sub { color:var(--muted); margin:0 0 22px; }
+  .row { display:grid; grid-template-columns: 256px 1fr; gap:28px; align-items:center;
+         background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px 22px; margin-bottom:14px; }
+  .big img { display:block; width:256px; height:256px; }
+  .meta h2 { margin:0 0 4px; font-size:17px; font-weight:600; }
+  .meta h2 code { color:var(--muted); font-size:12px; font-weight:400; margin-left:8px; }
+  .meta p { margin:0 0 14px; color:var(--muted); max-width:720px; }
+  .strips { display:flex; gap:18px; }
+  .strip { display:flex; align-items:flex-end; gap:22px; padding:14px 18px; border-radius:10px; }
+  .strip.dark { background:#0E1013; border:1px solid var(--line); }
+  .strip.light { background:#F3F4F6; border:1px solid #D9DDE3; }
+  .strip figure { margin:0; display:flex; flex-direction:column; align-items:center; gap:6px; }
+  .strip figcaption { font-size:11px; color:var(--muted); }
+  .strip.light figcaption { color:#6B7480; }
+  .s64 { width:64px; height:64px; } .s32 { width:32px; height:32px; } .s24 { width:24px; height:24px; } .s16 { width:16px; height:16px; }
+  .taskbar { display:flex; align-items:center; gap:10px; margin-top:12px; padding:6px 10px; background:#202328; border-radius:6px; width:max-content; }
+  .taskbar span { font-size:12px; color:#C9CED6; }
+</style>
+</head>
+<body>
+<h1><span>bungeejump</span> — app icon concepts</h1>
+<p class="sub">Each concept at 256 / 64 / 32 / 24 / 16 px (real pixels, no upscaling), on dark and on light backgrounds. Pure vector SVGs in this folder.</p>
+
+<div id="rows"></div>
+
+<script>
+const concepts = [
+  ["01-hanging-bars.svg", "Hanging bars",
+   "Waveform bars hang from a bridge like cords; their ends trace the catenary, and the centre bar is the bungee with the jumper at the bottom."],
+  ["02-cord-wave.svg", "Cord to wave",
+   "One glowing cord leaves the ledge, drops into a U, and rebounds into a fading sound wave: the jump and the voice are the same line."],
+  ["03-coil-mic.svg", "Coil mic",
+   "A microphone is the jumper, hanging from a coiled bungee cable, with voice arcs on both sides. Light tile."],
+  ["04-bubble-drop.svg", "Bubble drop",
+   "A speech bubble hangs on a cord from the top edge (amber knot), with a three-bar voice inside. Violet tile."],
+  ["05-ripple-jumper.svg", "Ripple jumper",
+   "A jumper on a cord, with voice ripples coming out of it. Reads like a 'speaking' or 'broadcast' glyph. Dark tile with glow."],
+  ["06-spring-wave.svg", "Spring wave",
+   "The bungee cord is a vertical sound wave (a stretched spring with a waveform envelope), ending in the jumper. One stroke and one dot."],
+  ["07-cradle.svg", "Cradle",
+   "A teal bungee cord sags between two amber anchors and carries the voice (three bars) in its curve. Night-indigo tile."],
+  ["08-bounce-trail.svg", "Bounce trail",
+   "The jumper's drop and rebound drawn as a sampled dot path that grows toward the jumper, like audio samples. Light tile."],
+];
+const sizes = [64, 32, 24, 16];
+const rows = document.getElementById("rows");
+for (const [file, name, why] of concepts) {
+  const strip = cls => `<div class="strip ${cls}">` + sizes.map(s =>
+      `<figure><img class="s${s}" src="${file}" alt=""><figcaption>${s}</figcaption></figure>`).join("") + `</div>`;
+  rows.insertAdjacentHTML("beforeend", `
+    <div class="row">
+      <div class="big"><img src="${file}" alt="${name}"></div>
+      <div class="meta">
+        <h2>${name}<code>${file}</code></h2>
+        <p>${why}</p>
+        <div class="strips">${strip("dark")}${strip("light")}</div>
+        <div class="taskbar"><img class="s16" src="${file}" alt=""><span>bungeejump</span>
+          <img class="s24" src="${file}" alt=""><img class="s32" src="${file}" alt=""></div>
+      </div>
+    </div>`);
+}
+</script>
+</body>
+</html>

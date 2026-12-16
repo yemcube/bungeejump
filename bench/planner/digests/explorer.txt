@@ -1,0 +1,37 @@
+WIN "Windows - File Explorer"
+e1 [window] "Windows - File Explorer"
+e2 [button] "Back" aid=BackButton disabled
+e3 [button] "Forward" aid=ForwardButton disabled
+e4 [button] "Up" aid=UpButton
+e5 [edit] "Address" value="C:\Windows" aid=AddressBar
+e6 [edit] "Search Windows" aid=SearchBox
+e7 [button] "New" aid=NewButton
+e8 [button] "Cut" disabled
+e9 [button] "Copy" disabled
+e10 [button] "Rename" disabled
+e11 [button] "Share" disabled
+e12 [button] "Delete" disabled
+e13 [button] "Sort" aid=SortButton
+e14 [button] "View" aid=ViewButton
+e15 [tree] "Navigation Pane"
+e16 [treeitem] "Home"
+e17 [treeitem] "Desktop"
+e18 [treeitem] "Downloads"
+e19 [treeitem] "Documents"
+e20 [treeitem] "This PC"
+e21 [list] "Items View" aid=ItemsView
+e22 [listitem] "addins" value="File folder"
+e23 [listitem] "appcompat" value="File folder"
+e24 [listitem] "Boot" value="File folder"
+e25 [listitem] "Fonts" value="File folder"
+e26 [listitem] "System32" value="File folder"
+e27 [listitem] "Temp" value="File folder"
+e28 [listitem] "bfsvc.exe" value="Application"
+e29 [listitem] "explorer.exe" value="Application"
+e30 [listitem] "notepad.exe" value="Application"
+e31 [listitem] "regedit.exe" value="Application"
+e32 [listitem] "system.ini" value="Configuration settings"
+e33 [listitem] "win.ini" value="Configuration settings"
+e34 [listitem] "WindowsUpdate.log" value="Text Document"
+e35 [text] "94 items"
+e36 [button] "Close"

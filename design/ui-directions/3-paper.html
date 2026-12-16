@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>bungeejump · Direction 3 · Paper</title>
+<script>// The logo as a live visualiser: drop, then rebounds whose height follows the voice level.
+function wavePath(w, h, amp, phase, mode) {
+  // geometry from the logo (256 grid): drop x=44, baseline 118, radii 40/26/16, dot r15; scaled to w x h box
+  const s = Math.min(w / 200, h / 150), ox = (w - 190 * s) / 2 - 32 * s, oy = (h - 142 * s) / 2 - 28 * s;
+  const X = x => ox + x * s, Y = y => oy + y * s;
+  const k = i => {
+    if (mode === 'idle') return 1;
+    if (mode === 'travel') return 0.55 + 0.45 * Math.sin(phase * 6 - i * 1.3);
+    return Math.max(0.25, Math.min(1.25, amp * (1 - i * 0.12) + 0.2 * Math.sin(phase * 9 + i)));
+  };
+  const r = [40, 26, 16], base = 118;
+  let d = `M${X(44)} ${Y(40)} V${Y(base)}`;
+  let x = 44, dir = [0, 1, 0];
+  r.forEach((ri, i) => { d += ` A${ri * s} ${ri * s * k(i)} 0 0 ${dir[i]} ${X(x + 2 * ri)} ${Y(base)}`; x += 2 * ri; });
+  return { d, dot: [X(208), Y(base)], s };
+}
+function mountWaves() {
+  document.querySelectorAll('svg[data-wave]').forEach(svg => {
+    const w = +svg.getAttribute('width'), h = +svg.getAttribute('height');
+    const mode = svg.dataset.wave, col = svg.dataset.color || 'currentColor', sw = +(svg.dataset.stroke || 24);
+    svg.innerHTML = `<path fill="none" stroke="${col}" stroke-linecap="round" stroke-linejoin="round"/><circle fill="${col}"/>`;
+    const p = svg.querySelector('path'), c = svg.querySelector('circle');
+    const t0 = performance.now();
+    function frame(t) {
+      const ph = (t - t0) / 1000, amp = 0.55 + 0.45 * Math.abs(Math.sin(ph * 2.3) * Math.sin(ph * 5.1 + 1));
+      const g = wavePath(w, h, amp, ph, mode);
+      p.setAttribute('d', g.d); p.setAttribute('stroke-width', sw * g.s);
+      c.setAttribute('cx', g.dot[0]); c.setAttribute('cy', g.dot[1]); c.setAttribute('r', 15 * g.s * (sw / 24));
+      if (mode !== 'idle') requestAnimationFrame(frame);
+    }
+    frame(t0 + 700);
+  });
+}
+addEventListener('DOMContentLoaded', mountWaves);
+</script>
+<style>
+:root{
+  --ground:#F4F6F5; --sheet:#FFFFFF; --line:#E2E8E6; --line2:#D3DCD9;
+  --ink:#0E1513; --muted:#56655F; --faint:#8C9994;
+  --teal:#38D6BE; --tealInk:#0A7A69; --amber:#B97A06; --amberBg:#FFF3DA; --red:#C2412F;
+  --ease:cubic-bezier(.2,.8,.2,1);
+  --sans:"Instrument Sans", sans-serif; --mono:"Cascadia Mono", Consolas, monospace;
+}
+*{box-sizing:border-box;margin:0}
+body{background:#cfd6d3;font-family:var(--sans);color:var(--ink);padding:36px 40px;width:1440px}
+.board-title{font:600 13px var(--mono);color:#3f4e49;letter-spacing:.02em;margin-bottom:6px}
+.board-sub{font:400 15px var(--sans);color:#33413c;margin-bottom:26px;max-width:860px}
+.stage{display:flex;gap:40px;align-items:flex-start}
+.win{width:900px;height:640px;background:var(--ground);border-radius:8px;border:1px solid #c3ccc8;box-shadow:0 30px 70px rgba(20,40,34,.25);overflow:hidden;display:flex;flex-direction:column}
+.top{height:48px;display:flex;align-items:center;padding-left:18px}
+.brand{display:flex;align-items:center;gap:9px;font:600 14px var(--sans)}
+.tile{width:20px;height:20px;border-radius:5px;background:var(--teal);display:grid;place-items:center}
+.seg{margin-left:28px;display:flex;background:#E8EDEB;border-radius:9px;padding:3px}
+.seg a{font:500 13px var(--sans);color:var(--muted);padding:5px 14px;border-radius:7px}
+.seg a.on{background:var(--sheet);color:var(--ink);box-shadow:0 1px 2px rgba(14,21,19,.08)}
+.caps{margin-left:auto;display:flex;height:100%} .caps span{width:46px;display:grid;place-items:center;color:var(--muted)}
+.body{display:grid;grid-template-columns:1.05fr 1fr;gap:18px;padding:10px 22px 22px;flex:1;min-height:0}
+.sheet{background:var(--sheet);border:1px solid var(--line);border-radius:14px;padding:26px 28px;display:flex;flex-direction:column}
+.lbl{font:600 12px var(--sans);color:var(--tealInk);display:flex;align-items:center;gap:8px}
+.lbl .d{width:7px;height:7px;border-radius:4px;background:var(--teal);box-shadow:0 0 0 4px rgba(56,214,190,.22)}
+.big{margin-top:auto;font:600 34px/1.1 var(--sans);font-stretch:96%;letter-spacing:-.03em}
+.big .caret{display:inline-block;width:3px;height:30px;background:var(--teal);vertical-align:-4px;margin-left:3px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.mark{margin:26px 0 auto}
+.input{margin-top:22px;height:46px;border:1px solid var(--line2);border-radius:23px;display:flex;align-items:center;padding:0 6px 0 18px;color:var(--faint);font-size:14.5px;transition:border-color .14s var(--ease),box-shadow .14s var(--ease)}
+.input:hover{border-color:#b9c6c1}
+.input .go{margin-left:auto;width:34px;height:34px;border-radius:17px;background:var(--ink);color:#fff;display:grid;place-items:center;font-size:14px;transition:transform .15s var(--ease)}
+.input .go:hover{transform:translateY(-1px)}
+.list{padding:22px 0 8px}
+.list h3{font:600 15px var(--sans);padding:0 26px 10px}
+.it{display:flex;gap:14px;padding:12px 26px;border-top:1px solid var(--line);transition:background .15s var(--ease)}
+.it:hover{background:#F8FAF9}
+.it .ic{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;font-size:13px;flex:none}
+.ic.ok{background:#E2F8F3;color:var(--tealInk)} .ic.bad{background:#FBE7E3;color:var(--red)} .ic.ask{background:var(--amberBg);color:var(--amber)}
+.it b{font-weight:600;font-size:14.5px;display:block;letter-spacing:-.01em}
+.it span{font-size:13px;color:var(--muted)}
+.it .m{margin-left:auto;font:400 12px var(--mono);color:var(--faint);white-space:nowrap}
+.bars{display:flex;flex-direction:column;gap:22px;padding-top:6px}
+.bars h4{font:600 12px var(--mono);color:#3f4e49;margin-bottom:8px}
+.bar{height:48px;border-radius:24px;background:#fff;box-shadow:0 1px 0 rgba(14,21,19,.04),0 12px 30px rgba(20,40,34,.18);display:inline-flex;align-items:center;padding:0 8px 0 10px;gap:12px;font:500 14.5px var(--sans);letter-spacing:-.01em}
+.dot{width:32px;height:32px;border-radius:16px;display:grid;place-items:center}
+.dot.l{background:var(--teal)} .dot.w{background:#FFE3A6} .dot.a{background:#FFE3A6} .dot.d{background:#E2F8F3}
+.btn{font:600 13px var(--sans);border-radius:16px;height:32px;padding:0 14px;display:inline-flex;align-items:center;transition:transform .15s var(--ease)}
+.btn:hover{transform:translateY(-1px)} .yes{background:var(--ink);color:#fff} .no{border:1px solid var(--line2)}
+.m2{font:400 12px var(--mono);color:var(--faint)}
+.note{font:400 13px var(--sans);color:#33413c;max-width:440px;line-height:1.5;margin-top:10px}
+</style></head><body>
+<div class="board-title">DIRECTION 3 · PAPER</div>
+<div class="board-sub">Light and friendly. One white sheet for what is happening now, one for what happened. Soft, rounded, ink buttons, teal only for “listening”.</div>
+<div class="stage">
+<div class="win">
+  <div class="top"><div class="brand"><div class="tile"><svg data-wave="idle" width="16" height="14" data-color="#0E1513" data-stroke="30"></svg></div>bungeejump</div>
+    <div class="seg"><a class="on">Now</a><a>History</a><a>Usage</a><a>Settings</a></div>
+    <div class="caps"><span><svg width="10" height="10"><path d="M0 5.5h10" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor"/></svg></span></div></div>
+  <div class="body">
+    <div class="sheet">
+      <div class="lbl"><span class="d"></span>Listening</div>
+      <svg class="mark" data-wave="live" width="150" height="96" data-color="#0E1513"></svg>
+      <div class="big">Draft an email to Ravi about tomorrow’s <span style="white-space:nowrap">demo<span class="caret"></span></span></div>
+      <div class="input">Or type it here<span class="go">↑</span></div>
+    </div>
+    <div class="sheet list" style="padding:22px 0 8px">
+      <h3>Today</h3>
+      <div class="it"><span class="ic ok">✓</span><div><b>Open Gmail and Chrome</b><span>Opened in Chrome</span></div><span class="m">0.2 s</span></div>
+      <div class="it"><span class="ic ok">✓</span><div><b>Draw a circle next to the square</b><span>Figma · checked the result</span></div><span class="m">2.9 s</span></div>
+      <div class="it"><span class="ic ask">?</span><div><b>Open jim</b><span>Asked: did you mean Gmail?</span></div><span class="m">—</span></div>
+      <div class="it"><span class="ic ok">✓</span><div><b>Set the volume to 30</b><span>Done</span></div><span class="m">0.1 s</span></div>
+      <div class="it"><span class="ic bad">✕</span><div><b>Book an Ola cab</b><span>Stopped: you used the mouse</span></div><span class="m">4.1 s</span></div>
+    </div>
+  </div>
+</div>
+<div class="bars">
+  <div><h4>BAR · LISTENING</h4><div class="bar"><span class="dot l"><svg data-wave="live" width="20" height="14" data-color="#0E1513" data-stroke="34"></svg></span>Open Gmail in Chr</div></div>
+  <div><h4>BAR · WORKING</h4><div class="bar"><span class="dot w"><svg data-wave="travel" width="20" height="14" data-color="#0E1513" data-stroke="34"></svg></span>Opening Chrome<span class="m2">0.4 s</span><span class="btn no">Stop</span></div></div>
+  <div><h4>BAR · ASKING</h4><div class="bar"><span class="dot a" style="font-weight:700;color:#8a5a00">?</span>Did you mean Gmail?<span class="btn yes">Yes</span><span class="btn no">No</span></div></div>
+  <div><h4>BAR · DONE</h4><div class="bar"><span class="dot d" style="color:#0A7A69">✓</span>Opened Gmail in Chrome<span class="m2">0.2 s</span></div></div>
+  <div class="note">A white capsule that sits well on light and dark wallpapers. The round badge on the left carries the state.</div>
+</div>
+</div>
+</body></html>

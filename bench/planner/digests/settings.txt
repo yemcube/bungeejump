@@ -1,0 +1,21 @@
+WIN "Settings"
+e1 [window] "Settings"
+e2 [button] "Back" aid=BackButton
+e3 [edit] "Find a setting" aid=SearchBox
+e4 [listitem] "System" aid=SettingsPageGroupSystem
+e5 [listitem] "Bluetooth & devices"
+e6 [listitem] "Network & internet"
+e7 [listitem] "Personalisation"
+e8 [listitem] "Apps"
+e9 [listitem] "Accounts"
+e10 [text] "System  >  Display"
+e11 [slider] "Brightness" value="70"
+e12 [button] "Night light" value="Off" aid=NightLightToggle
+e13 [group] "Scale & layout"
+e14 [combobox] "Scale" value="100% (Recommended)" aid=ScaleComboBox
+e15 [combobox] "Display resolution" value="3440 × 1440 (Recommended)" aid=ResolutionComboBox
+e16 [combobox] "Display orientation" value="Landscape" aid=OrientationComboBox
+e17 [button] "Multiple displays" aid=MultiDisplayExpander
+e18 [hyperlink] "Advanced display"
+e19 [hyperlink] "Graphics"
+e20 [button] "Close"

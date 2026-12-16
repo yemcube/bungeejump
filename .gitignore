@@ -1,0 +1,21 @@
+.env
+*.env
+target/
+**/target/
+bench/results/*.png
+traces/
+**/traces/
+bench/tmp/
+bench/planner/.venv/
+models/
+dist/
+# Third-party spike checkouts (not ours to publish)
+bench/spike/
+# Run outputs: UI traces and memory logs can contain window titles and other personal data
+bench/results/
+bench/planner/results/
+**/*.jsonl.bak
+design/**/tmp_profile/
+.claude/
+# Session notes about the local machine
+docs/HANDOFF_FROM_ORIGINAL_SESSION.md

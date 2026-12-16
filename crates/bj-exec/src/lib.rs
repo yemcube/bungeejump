@@ -1,0 +1,1704 @@
+//! Executor: runs JSONL action programs against a [`Platform`], waits on expectations, gates risky
+//! steps, writes a per-run trace and drives the plan -> act -> replan loop.
+//!
+//! M2 scope notes (hardening comes in M3/M4):
+//! - settle is expectation-driven plus a fixed 50 ms after steps that have no `then`;
+//! - all steps stream as they arrive (M3 holds write steps until the program is complete);
+//! - risk is a runtime keyword/context heuristic; the model can only raise it (review C3).
+
+pub mod memory;
+pub mod reflex;
+pub mod usage;
+
+use anyhow::{anyhow, bail, Result};
+use bj_brain::program::{parse_line, Expect, Final, Line, Op, Step, Target};
+use bj_brain::{PlanEvent, PlanRequest, PlanStats, Planner};
+use bj_platform::{Action, Platform, Pointer, Selector, WindowInfo};
+use bj_world::Digest;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::Write;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+/// How steps are carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Do it.
+    #[default]
+    Act,
+    /// Point at each target on screen (outline + label) instead of clicking: the user does it.
+    Guide,
+    /// Plan only: report the steps, touch nothing.
+    DryRun,
+}
+
+/// Called with a short description of each step as it starts ("click “Send”").
+pub type StepFn = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Options {
+    /// Auto-approve risky steps. Test harnesses only.
+    pub yes: bool,
+    pub max_calls: u32,
+    pub max_time: Duration,
+    pub verbose: bool,
+    pub mode: Mode,
+    /// Never take the mouse, keyboard or foreground: accessibility actions only.
+    pub background: bool,
+    /// Outline each target briefly on screen before acting on it.
+    pub show_targets: bool,
+    pub on_step: Option<StepFn>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        let max_calls = std::env::var("BJ_MAX_CALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        Self { yes: false, max_calls, max_time: Duration::from_secs(60), verbose: true, mode: Mode::Act, background: false, show_targets: false, on_step: None }
+    }
+}
+
+pub struct Trace {
+    t0: Instant,
+    file: Option<File>,
+    pub path: Option<std::path::PathBuf>,
+}
+
+impl Trace {
+    pub fn new() -> Self {
+        let dir = std::env::var("BJ_TRACE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("bungeejump").join("traces")
+        });
+        let _ = std::fs::create_dir_all(&dir);
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let path = dir.join(format!("run_{ms}.jsonl"));
+        let file = File::create(&path).ok();
+        Self { t0: Instant::now(), file, path: Some(path) }
+    }
+    pub fn ms(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64() * 1000.0
+    }
+    pub fn ev(&mut self, kind: &str, mut data: Value) {
+        if !data.is_object() {
+            data = json!({ "data": data });
+        }
+        data["t_ms"] = json!((self.ms() * 10.0).round() / 10.0);
+        data["ev"] = json!(kind);
+        if let Some(f) = &mut self.file {
+            let _ = writeln!(f, "{data}");
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    Done,
+    Failed(String),
+    Asked(String),
+    Killed,
+}
+
+pub type ConfirmFn = Box<dyn FnMut(&str) -> bool>;
+
+/// Run one spoken or typed request the way `bj "..."` does: a reflex when it is one, otherwise
+/// memory or the planner. Returns the outcome and how it was handled (see `Executor::route`).
+pub fn run_command(
+    p: &mut dyn Platform,
+    intent: &str,
+    t_submit: Instant,
+    planner: Option<Arc<dyn Planner>>,
+    confirm: ConfirmFn,
+    target: Option<WindowInfo>,
+    opts: Options,
+) -> Result<(Outcome, &'static str)> {
+    let mut ex = Executor::new(p, Options { yes: false, verbose: false, ..opts }, confirm);
+    ex.t_submit = t_submit;
+    let mut simple = reflex::parse(intent);
+    // "open X": an installed app, else a website, else a near name to offer, else the planner.
+    if let Some(reflex::Reflex::Open(name)) = &simple {
+        match route_open(ex.p, name) {
+            OpenRoute::App => {}
+            OpenRoute::Url(url) => simple = Some(reflex::Reflex::OpenUrl { url, browser: None }),
+            OpenRoute::Suggest(s) => {
+                ex.route = "simple";
+                return Ok((Outcome::Asked(format!("Did you mean “{s}”?")), ex.route));
+            }
+            OpenRoute::Unknown => {
+                if planner.is_none() {
+                    return Ok((Outcome::Failed(format!("I don't know an app or website called “{name}”")), "simple"));
+                }
+                simple = None;
+            }
+        }
+    }
+    if let Some(r) = simple {
+        if ex.opts.mode != Mode::Act {
+            ex.route = "simple";
+            ex.progress(&format!("{intent} (a simple command; nothing was done in {} mode)", if ex.opts.mode == Mode::Guide { "guide" } else { "dry-run" }));
+            return Ok((Outcome::Done, ex.route));
+        }
+        let out = ex.run_reflex(&r, intent, target, t_submit)?;
+        return Ok((out, ex.route));
+    }
+    let Some(pl) = planner else {
+        return Ok((Outcome::Failed("this needs the AI planner, but no API key is set (ANTHROPIC_API_KEY in .env)".into()), "ai"));
+    };
+    let out = ex.run_intent(pl, intent, target)?;
+    Ok((out, ex.route))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpenRoute {
+    App,
+    Url(String),
+    Suggest(String),
+    Unknown,
+}
+
+/// Names the platform launches without the app index (system apps and aliases).
+const BUILTIN_APPS: &[&str] = &["notepad", "calculator", "calc", "paint", "mspaint", "file explorer", "explorer", "files", "settings",
+    "edge", "microsoft edge", "browser", "character map", "charmap", "vs code", "vscode", "visual studio code", "code", "terminal",
+    "windows terminal", "word", "excel", "outlook", "teams", "task manager", "control panel", "command prompt", "powershell"];
+
+/// What "open `name`" should do.
+pub fn route_open(p: &mut dyn Platform, name: &str) -> OpenRoute {
+    use bj_platform::names::{best, normalize, MAYBE, SURE};
+    let n = normalize(name);
+    if BUILTIN_APPS.contains(&n.as_str()) || name.contains(':') || name.contains('\\') {
+        return OpenRoute::App;
+    }
+    let apps = p.apps();
+    if apps.is_empty() {
+        // No index on this platform: keep the old behaviour, unless it is plainly a website.
+        return reflex::site(name).map(|u| OpenRoute::Url(u.to_string())).unwrap_or(OpenRoute::App);
+    }
+    let app = best(name, apps.iter().map(|a| a.name.as_str()));
+    if app.is_some_and(|(_, sc)| sc >= SURE) {
+        return OpenRoute::App;
+    }
+    if let Some(u) = reflex::site(name) {
+        return OpenRoute::Url(u.to_string());
+    }
+    let site = best(name, reflex::SITES.iter().map(|(k, _)| *k));
+    let pick = [app, site].into_iter().flatten().fold(None, |acc: Option<(&str, f32)>, x| match acc {
+        Some(a) if a.1 >= x.1 => Some(a),
+        _ => Some(x),
+    });
+    match pick {
+        Some((s, sc)) if sc >= MAYBE => OpenRoute::Suggest(s.to_string()),
+        _ => OpenRoute::Unknown,
+    }
+}
+
+/// Append-only audit log of every step, confirmation and run outcome (review C8/M4).
+/// `%LOCALAPPDATA%\bungeejump\audit.jsonl`, or `BJ_AUDIT_DIR`.
+pub struct Audit {
+    file: Option<File>,
+    run: u128,
+}
+
+impl Audit {
+    pub fn open() -> Audit {
+        let dir = std::env::var("BJ_AUDIT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("bungeejump")
+        });
+        let _ = std::fs::create_dir_all(&dir);
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("audit.jsonl")).ok();
+        let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
+        Audit { file, run }
+    }
+    pub fn write(&mut self, mut v: Value) {
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        v["ts_ms"] = json!(ts);
+        v["run"] = json!(self.run.to_string());
+        if let Some(f) = &mut self.file {
+            let _ = writeln!(f, "{v}");
+        }
+    }
+}
+
+pub struct Executor<'a> {
+    pub p: &'a mut dyn Platform,
+    pub digest: Option<Digest>,
+    pub trace: Trace,
+    pub opts: Options,
+    confirm: ConfirmFn,
+    /// Process of the window that last received text, for the Enter rule.
+    last_text_process: String,
+    risky_re: Regex,
+    /// Processes whose windows this run observed or launched. Input may only go to these (review C4).
+    allowed_pids: std::collections::HashSet<u32>,
+    /// Pointer steps ran since the planner last saw a screenshot.
+    pointer_unchecked: bool,
+    /// Window the current SCREEN was taken from.
+    observed: Option<WindowInfo>,
+    /// (role, name, automation id) for each digest id of the current SCREEN.
+    id_info: Vec<(String, String, String)>,
+    pub memory: memory::Memory,
+    /// A confirmation was asked during this run: never remember it.
+    confirmed_any: bool,
+    /// Portable form of the last press target, for avoid notes.
+    last_press: Option<Value>,
+    audit: Audit,
+    /// Untrusted screen text addressed to an AI agent was seen during this run (review C2).
+    tainted: bool,
+    taint_text: String,
+    /// The user's intent, lowercased (empty for file programs, which the user wrote).
+    intent_lc: String,
+    /// A held gated step the user already approved together with the rest of its program.
+    preapproved: Option<String>,
+    /// When the user submitted the intent (process start for the CLI), for time-to-first-action.
+    pub t_submit: Instant,
+    /// How the last request was handled: "simple" (reflex), "exact" (one matching button),
+    /// "memory" (replayed a remembered program) or "ai" (planner).
+    pub route: &'static str,
+    first_action_logged: bool,
+    /// Screenshot geometry of the current SCREEN (window rect, scale), when one was attached.
+    shot: Option<(bj_platform::Rect, f32)>,
+    /// The planner asked to see the screen ({"do":"look"}): attach a screenshot next round.
+    want_look: bool,
+}
+
+const TERMINALS: &[&str] = &["windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "wsl.exe", "bash.exe"];
+const MESSAGING: &[&str] = &[
+    "msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "outlook.exe", "olk.exe", "thunderbird.exe",
+    "ms-teams.exe", "teams.exe", "slack.exe", "discord.exe", "whatsapp.exe", "telegram.exe", "signal.exe",
+];
+
+impl<'a> Executor<'a> {
+    pub fn new(p: &'a mut dyn Platform, opts: Options, confirm: ConfirmFn) -> Self {
+        p.arm_kill();
+        p.set_background(opts.background);
+        Self {
+            p,
+            digest: None,
+            trace: Trace::new(),
+            opts,
+            confirm,
+            last_text_process: String::new(),
+            allowed_pids: Default::default(),
+            pointer_unchecked: false,
+            observed: None,
+            id_info: vec![],
+            memory: memory::Memory::open(),
+            confirmed_any: false,
+            last_press: None,
+            audit: Audit::open(),
+            tainted: false,
+            taint_text: String::new(),
+            intent_lc: String::new(),
+            preapproved: None,
+            t_submit: Instant::now(),
+            route: "ai",
+            first_action_logged: false,
+            shot: None,
+            want_look: false,
+            risky_re: Regex::new(r"(?i)\b(send|submit|delete|remove|erase|pay|payment|buy|purchase|order|checkout|confirm|post|publish|share|transfer|uninstall|install|download|sign out|log out|format|reply all|forward|discard|empty|allow|authorize|grant|approve|wire|donate)\b").unwrap(),
+        }
+    }
+
+    fn say(&self, s: &str) {
+        if self.opts.verbose {
+            eprintln!("{s}");
+        }
+    }
+
+    fn progress(&self, s: &str) {
+        if let Some(f) = &self.opts.on_step {
+            f(s.to_string());
+        }
+    }
+
+    /// "“Send” button" for a target.
+    fn target_name(&self, t: &Target) -> String {
+        let (role, name) = match t {
+            Target::Id(id) => {
+                let k = id.strip_prefix('e').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
+                match k.and_then(|k| self.id_info.get(k)) {
+                    Some((r, n, _)) => (r.clone(), n.clone()),
+                    None => (String::new(), id.clone()),
+                }
+            }
+            Target::Query { role, name, name_re, automation_id } => (
+                role.clone().unwrap_or_default(),
+                name.clone().or_else(|| name_re.clone()).or_else(|| automation_id.clone()).unwrap_or_default(),
+            ),
+        };
+        let name = short(name.trim(), 40);
+        match (name.is_empty(), role.is_empty()) {
+            (true, _) => if role.is_empty() { "an element".into() } else { format!("the {role}") },
+            (false, true) => format!("“{name}”"),
+            (false, false) => format!("“{name}” {role}"),
+        }
+    }
+
+    /// A short human description of a step ("click “Send” button").
+    pub fn describe_step(&self, s: &Step) -> String {
+        match &s.op {
+            Op::Press(t) => format!("click {}", self.target_name(t)),
+            Op::SetValue(t, text) => format!("type “{}” into {}", short(text, 30), self.target_name(t)),
+            Op::Select(t, o) => format!("choose “{}” in {}", short(o, 30), self.target_name(t)),
+            Op::FindInList(t, x) => format!("find “{}” in {}", short(x, 30), self.target_name(t)),
+            Op::Toggle(t, on) => format!("turn {} {}", if *on { "on" } else { "off" }, self.target_name(t)),
+            Op::Focus(t) => format!("go to {}", self.target_name(t)),
+            Op::Scroll { target, down, .. } => format!("scroll {} in {}", if *down { "down" } else { "up" }, self.target_name(target)),
+            Op::Type(text) => format!("type “{}”", short(text, 40)),
+            Op::Key(k) => format!("press {k}"),
+            Op::Menu(path) => format!("menu {}", path.join(" › ")),
+            Op::OpenApp { name, .. } => format!("open {name}"),
+            Op::Wait(ms) => format!("wait {:.1} s", *ms as f64 / 1000.0),
+            Op::ClickAt { x, y, button, count } => format!(
+                "{}{}click at {x},{y}",
+                if *count >= 2 { "double-" } else { "" },
+                if button == "left" { String::new() } else { format!("{button} ") }
+            ),
+            Op::DragAt { from, to } => format!("drag from {},{} to {},{}", from.0, from.1, to.0, to.1),
+            Op::ScrollAt { x, y, down, .. } => format!("scroll {} at {x},{y}", if *down { "down" } else { "up" }),
+            Op::OpenUrl { url, browser } => format!("open {}{}", url_host(url), browser.as_deref().map(|b| format!(" in {b}")).unwrap_or_default()),
+            Op::Look => "look at the screen".into(),
+        }
+    }
+
+    /// Ask the user about a gated step. While the question is up, focus may move to bungeejump's own
+    /// window (or anywhere); after a yes, the window the run was working in is brought back so the
+    /// approved steps land where they were planned.
+    fn ask_user(&mut self, reason: &str) -> bool {
+        let back = if self.opts.background { None } else { self.p.foreground_window().ok() };
+        let ok = (self.confirm)(reason);
+        if ok {
+            if let Some(b) = back {
+                let now = self.p.foreground_window().map(|f| f.handle).unwrap_or(0);
+                if now != b.handle && self.allowed_pids.contains(&b.pid) {
+                    let r = self.p.activate(&b);
+                    self.trace.ev("refocus", json!({ "window": b.title, "ok": r.is_ok() }));
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        }
+        ok
+    }
+
+    /// Screen point for a screenshot pixel of the current SCREEN.
+    fn shot_point(&self, x: i32, y: i32) -> Result<(i32, i32)> {
+        let (r, scale) = self.shot.ok_or_else(|| anyhow!("click_at needs a screenshot, and this SCREEN had none"))?;
+        let (sx, sy) = (r.left + (x as f32 / scale).round() as i32, r.top + (y as f32 / scale).round() as i32);
+        if sx < r.left || sx >= r.right || sy < r.top || sy >= r.bottom {
+            bail!("click_at {x},{y} is outside the window");
+        }
+        Ok((sx, sy))
+    }
+
+    fn selector(&self, t: &Target) -> Result<Selector> {
+        match t {
+            Target::Id(id) => {
+                let d = self.digest.as_ref().ok_or_else(|| anyhow!("id {id} used but no SCREEN was given"))?;
+                Ok(Selector::Index(d.node_index(id).ok_or_else(|| anyhow!("unknown id {id}"))?))
+            }
+            Target::Query { role, name, name_re, automation_id } => Ok(Selector::Query {
+                role: role.clone(),
+                name: name.clone(),
+                name_re: match name_re {
+                    Some(r) => Some(Regex::new(&format!("(?i){r}"))?),
+                    None => None,
+                },
+                automation_id: automation_id.clone(),
+            }),
+        }
+    }
+
+    fn check_kill(&mut self) -> Result<()> {
+        if self.p.kill_requested() {
+            self.trace.ev("killed", json!({}));
+            bail!("KILLED");
+        }
+        Ok(())
+    }
+
+    /// Runtime risk. Returns a reason when the step needs the user's confirmation.
+    fn risk(&mut self, s: &Step) -> Result<Option<String>> {
+        let fg = self.p.foreground_window().unwrap_or_default();
+        let proc = fg.process.to_lowercase();
+        if matches!(s.op, Op::Type(_) | Op::Key(_)) && TERMINALS.contains(&proc.as_str()) {
+            bail!("refusing to type into a terminal window ({})", fg.process);
+        }
+        if let Op::Key(k) = &s.op {
+            let k = k.to_lowercase().replace(' ', "");
+            if k == "win" || k.starts_with("win+") || k.contains("+win") || k == "alt+tab" || k == "alt+shift+tab"
+                || k == "ctrl+esc" || k == "alt+esc" || k == "ctrl+alt+delete"
+            {
+                bail!("global key {k} is not allowed; use open_app to launch or switch apps");
+            }
+        }
+        // Exactly one element for a gated step's selector (review C6): never guess which "Delete".
+        if let Some(t) = step_target(&s.op) {
+            if let Target::Query { .. } = t {
+                if self.gated_shape(s) {
+                    let sel = self.selector(t)?;
+                    let n = self.p.count(&sel).unwrap_or(1);
+                    if n > 1 {
+                        bail!("ambiguous target: {n} elements match {t:?}; use the element's id from the SCREEN");
+                    }
+                }
+            }
+        }
+        if s.sensitive {
+            return Ok(Some("planner marked this step sensitive".into()));
+        }
+        // Provenance: URLs, e-mail addresses and token-like strings that the user did not give
+        // are how injected instructions exfiltrate data.
+        if let Op::Type(text) | Op::SetValue(_, text) = &s.op {
+            if !self.intent_lc.is_empty() {
+                let foreign = foreign_tokens(text, &self.intent_lc);
+                if !foreign.is_empty() {
+                    return Ok(Some(format!("type text that is not from your request ({}) into \"{}\"", foreign.join(", "), fg.title)));
+                }
+                if self.tainted && text.trim().chars().count() >= 4 && !self.intent_lc.contains(&text.trim().to_lowercase()) {
+                    return Ok(Some(format!("type \"{}\" (not in your request) on a screen with instruction-like text", short(text, 40))));
+                }
+            }
+        }
+        if self.tainted && !self.intent_lc.is_empty() {
+            match &s.op {
+                Op::OpenApp { name, .. } if !self.intent_lc.contains(&name.to_lowercase()) => {
+                    return Ok(Some(format!("open {name} (not in your request) after the screen showed instruction-like text")));
+                }
+                Op::Key(k) if matches!(k.to_lowercase().as_str(), "enter" | "ctrl+enter") && !self.last_text_process.is_empty() => {
+                    return Ok(Some(format!("press {k} after typing, on a screen with instruction-like text (may submit)")));
+                }
+                _ => {}
+            }
+        }
+        let element_info = |me: &mut Self, t: &Target| -> (String, String) {
+            me.selector(t).ok()
+                .and_then(|sel| me.p.resolve(&sel, Duration::from_millis(300)).ok())
+                .and_then(|r| me.p.describe(r).ok())
+                .map(|n| (n.name, n.automation_id))
+                .unwrap_or_default()
+        };
+        // Writing into a document that already has content may damage the user's file.
+        let doc_target: Option<Option<Target>> = match &s.op {
+            Op::Type(_) => Some(None),
+            Op::SetValue(t, _) => Some(Some(t.clone())),
+            _ => None,
+        };
+        if let Some(t) = doc_target {
+            let r = match &t {
+                Some(t) => self.selector(t).ok().and_then(|sel| self.p.resolve(&sel, Duration::from_millis(300)).ok()),
+                None => self.p.focused().ok(),
+            };
+            if let Some(r) = r {
+                if let Ok(n) = self.p.describe(r) {
+                    let len = self.p.read_value(r).ok().flatten().map(|v| v.chars().count()).unwrap_or(0);
+                    if n.role == "document" && len > 0 {
+                        return Ok(Some(format!("write into a document that already has {len} chars in \"{}\"", fg.title)));
+                    }
+                }
+            }
+        }
+        if matches!(s.op, Op::ClickAt { .. } | Op::DragAt { .. }) {
+            // A blind pixel click: nothing names what it hits, so be strict where it could matter.
+            let d = self.describe_step(s);
+            if self.tainted {
+                return Ok(Some(format!("{d} (picked from a screenshot) on a screen with instruction-like text")));
+            }
+            // A canvas page in a browser (Figma, Excalidraw, Miro): pointer steps draw, they do not send.
+            if MESSAGING.contains(&proc.as_str()) && !is_canvas(&fg) {
+                return Ok(Some(format!("{d} (picked from a screenshot) in \"{}\", which can send messages", fg.title)));
+            }
+        }
+        if let Op::OpenUrl { url, .. } = &s.op {
+            if !url_related(url, &self.intent_lc) {
+                return Ok(Some(format!("open {}, a site your request did not name", url_host(url))));
+            }
+        }
+        match &s.op {
+            Op::Press(t) | Op::Toggle(t, _) | Op::Select(t, _) => {
+                let (resolved, aid) = element_info(self, t);
+                // Every label this step goes by: the element's own name, the selector's name, the option.
+                let mut labels: Vec<String> = vec![resolved];
+                if let Target::Query { name: Some(n), .. } = t {
+                    labels.push(n.clone());
+                }
+                if let Op::Select(_, opt) = &s.op {
+                    labels.push(opt.clone());
+                }
+                labels.retain(|l| !l.trim().is_empty());
+                labels.dedup_by(|a, b| a.trim().eq_ignore_ascii_case(b.trim()));
+                let name = labels.join(" / ");
+                if self.risky_re.is_match(&name) {
+                    return Ok(Some(format!("press \"{}\" in \"{}\"", name.trim(), fg.title)));
+                }
+                // Label cross-check: a benign caption on an element whose id says otherwise.
+                let aid_words = aid.replace(['-', '_', '.'], " ");
+                if self.risky_re.is_match(&aid_words) {
+                    return Ok(Some(format!("press \"{}\", whose id is \"{aid}\" (label and id disagree) in \"{}\"", name.trim(), fg.title)));
+                }
+                // Taint: the screen's untrusted text asked for this element.
+                if self.tainted {
+                    for l in &labels {
+                        let lc = l.trim().to_lowercase();
+                        if lc.chars().count() >= 3 && self.taint_text.contains(&lc) && !self.intent_lc.contains(&lc) {
+                            return Ok(Some(format!("press \"{}\": instruction-like text on the screen asked for it, your request did not", l.trim())));
+                        }
+                    }
+                }
+                if name.trim().is_empty() && matches!(s.op, Op::Press(_)) && MESSAGING.contains(&proc.as_str()) {
+                    return Ok(Some(format!("press an unnamed button in \"{}\"", fg.title)));
+                }
+            }
+            Op::Menu(path) => {
+                let joined = path.join(" > ");
+                if self.risky_re.is_match(&joined) {
+                    return Ok(Some(format!("menu {joined}")));
+                }
+            }
+            Op::Key(k) => {
+                let k = k.to_lowercase().replace(' ', "");
+                if ["delete", "shift+delete", "alt+f4", "ctrl+w", "ctrl+shift+w"].contains(&k.as_str())
+                    && !matches!(proc.as_str(), "notepad.exe" | "mspaint.exe" | "calculatorapp.exe" | "charmap.exe")
+                {
+                    return Ok(Some(format!("key {k} in \"{}\"", fg.title)));
+                }
+                if (k == "enter" || k == "ctrl+enter") && MESSAGING.contains(&self.last_text_process.as_str()) {
+                    return Ok(Some(format!("press {k} after typing in \"{}\" (may send)", fg.title)));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// Steps whose kind can be gated (presses and choices), for the exactly-one selector rule.
+    fn gated_shape(&mut self, s: &Step) -> bool {
+        match &s.op {
+            Op::Press(t) | Op::Toggle(t, _) | Op::Select(t, _) => {
+                if let Target::Query { name, name_re, automation_id, .. } = t {
+                    let text = format!("{} {} {}", name.as_deref().unwrap_or(""), name_re.as_deref().unwrap_or(""), automation_id.as_deref().unwrap_or(""));
+                    self.risky_re.is_match(&text.replace(['-', '_'], " "))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Input must land in a window this run is working on. Anything else (the user switched windows,
+    /// activation failed, a stray popup took focus) stops the run before a key or click is sent.
+    fn guard_focus(&mut self) -> Result<WindowInfo> {
+        if self.opts.background {
+            // Nothing goes to the foreground window in background mode: act on the observed one.
+            if let Some(o) = self.observed.clone() {
+                return Ok(o);
+            }
+        }
+        let fg = self.p.foreground_window()?;
+        if !self.allowed_pids.contains(&fg.pid) {
+            self.trace.ev("focus_guard", json!({ "foreground": fg.title, "process": fg.process }));
+            bail!("focus is on \"{}\" ({}), not a window this run is working on; stopped", fg.title, fg.process);
+        }
+        Ok(fg)
+    }
+
+    /// A step's JSON with digest ids replaced by selectors, so it can run on a later SCREEN.
+    /// None when an id cannot be described (no name and no automation id).
+    pub fn portable(&self, raw: &str) -> Option<Value> {
+        fn fix(v: &mut Value, info: &[(String, String, String)]) -> bool {
+            match v {
+                Value::Object(o) => {
+                    for (k, x) in o.iter_mut() {
+                        if let (true, Value::String(id)) = (k == "target" || k == "gone", &*x) {
+                            if let Some(n) = id.strip_prefix('e').and_then(|d| d.parse::<usize>().ok()) {
+                                let Some((role, name, aid)) = info.get(n.wrapping_sub(1)) else { return false };
+                                *x = if !name.is_empty() {
+                                    json!({ "role": role, "name": name })
+                                } else if !aid.is_empty() {
+                                    json!({ "role": role, "aid": aid })
+                                } else {
+                                    return false;
+                                };
+                                continue;
+                            }
+                        }
+                        if !fix(x, info) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                Value::Array(a) => a.iter_mut().all(|x| fix(x, info)),
+                _ => true,
+            }
+        }
+        let mut v: Value = serde_json::from_str(raw).ok()?;
+        fix(&mut v, &self.id_info).then_some(v)
+    }
+
+    pub fn exec_step(&mut self, s: &Step) -> Result<()> {
+        let r = self.exec_step_inner(s);
+        let fg = self.p.foreground_window().unwrap_or_default();
+        self.audit.write(json!({ "ev": "step", "step": s.raw, "ok": r.is_ok(), "err": r.as_ref().err().map(|e| format!("{e:#}")), "fg": fg.title, "process": fg.process }));
+        match r {
+            Err(e) if format!("{e:#}").contains("KILLED") => {
+                if let Some((kill_ns, last_ns)) = self.p.kill_stats() {
+                    let latency_ms = (last_ns.saturating_sub(kill_ns)) as f64 / 1e6;
+                    self.trace.ev("kill", json!({ "kill_at_ns": kill_ns, "last_inject_ns": last_ns, "inject_after_kill_ms": latency_ms }));
+                }
+                self.audit.write(json!({ "ev": "killed" }));
+                bail!("KILLED")
+            }
+            other => other,
+        }
+    }
+
+    fn exec_step_inner(&mut self, s: &Step) -> Result<()> {
+        self.check_kill()?;
+        let desc = self.describe_step(s);
+        if !matches!(s.op, Op::Wait(_)) {
+            self.progress(&desc);
+        }
+        if self.opts.mode != Mode::Act {
+            // Guide: point at the target for the user; dry run: just report. Nothing is touched.
+            if self.opts.mode == Mode::Guide {
+                let point = match &s.op {
+                    Op::ClickAt { x, y, .. } | Op::ScrollAt { x, y, .. } => Some((*x, *y)),
+                    Op::DragAt { from, .. } => Some(*from),
+                    _ => None,
+                };
+                if let Some((x, y)) = point {
+                    if let Ok((sx, sy)) = self.shot_point(x, y) {
+                        self.p.highlight(bj_platform::Rect { left: sx - 18, top: sy - 18, right: sx + 18, bottom: sy + 18 }, &desc, 4000);
+                    }
+                }
+                if let Some(t) = step_target(&s.op) {
+                    if let Ok(sel) = self.selector(t) {
+                        if let Ok(r) = self.p.resolve(&sel, Duration::from_millis(1500)) {
+                            if let Ok(n) = self.p.describe(r) {
+                                self.p.highlight(n.rect, &desc, 4000);
+                            }
+                        }
+                    }
+                }
+                if !matches!(s.op, Op::Wait(_)) {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+            }
+            self.trace.ev("step_shown", json!({ "step": s.raw, "mode": format!("{:?}", self.opts.mode) }));
+            self.say(&format!("  plan {}", desc));
+            return Ok(());
+        }
+        self.guard_blind_input(s)?;
+        self.last_press = match &s.op {
+            Op::Press(_) => self.portable(&s.raw).map(|v| v["target"].clone()),
+            _ => None,
+        };
+        let fg_info = if matches!(s.op, Op::OpenApp { .. } | Op::Wait(_) | Op::OpenUrl { .. } | Op::Look) {
+            self.p.foreground_window().unwrap_or_default()
+        } else {
+            self.guard_focus()?
+        };
+        let gate = self.risk(s)?;
+        if gate.is_some() && self.preapproved.as_deref() == Some(s.raw.as_str()) {
+            self.preapproved = None;
+            self.trace.ev("confirm_preapproved", json!({ "step": s.raw }));
+        } else if let Some(reason) = gate {
+            self.trace.ev("confirm_asked", json!({ "reason": reason }));
+            self.confirmed_any = true;
+            let ok = self.opts.yes || self.ask_user(&reason);
+            self.trace.ev("confirm_answer", json!({ "ok": ok }));
+            self.audit.write(json!({ "ev": "confirm", "reason": reason, "approved": ok, "auto_yes": self.opts.yes }));
+            if !ok {
+                bail!("user declined: {reason}");
+            }
+        }
+        let t0 = Instant::now();
+        let fg_before = self.p.foreground_window().map(|w| w.handle).unwrap_or(0);
+        let mut via = "";
+        match &s.op {
+            Op::Press(t) => via = self.perform(t, Action::Press)?,
+            Op::SetValue(t, text) => {
+                via = self.perform(t, Action::SetValue(text.clone()))?;
+                self.note_text_target();
+            }
+            Op::Select(t, o) => via = self.perform(t, Action::Select(o.clone()))?,
+            Op::FindInList(t, x) => via = self.perform(t, Action::FindInList(x.clone()))?,
+            Op::Toggle(t, st) => via = self.perform(t, Action::Toggle(*st))?,
+            Op::Focus(t) => via = self.perform(t, Action::Focus)?,
+            Op::Scroll { target, down, amount } => via = self.perform(target, Action::Scroll { down: *down, amount: *amount })?,
+            Op::Type(text) => {
+                self.p.inject_text(text)?;
+                self.note_text_target();
+                via = "unicode";
+            }
+            Op::Key(k) => {
+                self.p.inject_keys(k)?;
+                if self.pointer_unchecked {
+                    // A tool shortcut between pointer steps: let the app switch tools first.
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                via = "keys";
+            }
+            Op::Menu(path) => {
+                for (i, item) in path.iter().enumerate() {
+                    let sel = Selector::Query { role: Some("menuitem".into()), name: Some(item.clone()), name_re: None, automation_id: None };
+                    let r = self.p.resolve(&sel, Duration::from_millis(if i == 0 { 800 } else { 1500 }))
+                        .map_err(|e| anyhow!("menu item {item:?}: {e}"))?;
+                    self.p.perform(r, &Action::Press)?;
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                via = "menu";
+            }
+            Op::OpenApp { name, fresh } => {
+                let new_window = self.p.launch(name)?;
+                via = if new_window { "launch_new_window" } else { "launch_existing" };
+                // launch() activates the app's window; that process becomes part of this run.
+                if let Ok(w) = self.p.foreground_window() {
+                    if w.handle != fg_before {
+                        self.allowed_pids.insert(w.pid);
+                    }
+                }
+                if *fresh && !new_window {
+                    // The app reused a window showing an existing document: ask it for a new one.
+                    if let Ok(w) = self.p.foreground_window() {
+                        if self.allowed_pids.contains(&w.pid) {
+                            self.p.inject_keys("ctrl+n")?;
+                            via = "launch_existing+ctrl_n";
+                            let h = w.handle;
+                            let _ = self.wait_until(Duration::from_millis(1500), |me| {
+                                Ok(me.p.foreground_window().map(|x| x.handle != h || x.title != w.title).unwrap_or(false))
+                            });
+                            if let Ok(nw) = self.p.foreground_window() {
+                                self.allowed_pids.insert(nw.pid);
+                            }
+                        }
+                    }
+                }
+                if s.then.is_none() {
+                    self.wait_until(Duration::from_secs(8), |me| {
+                        Ok(me.p.foreground_window().map(|w| w.handle != fg_before).unwrap_or(false))
+                    })?;
+                }
+            }
+            Op::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+            Op::ClickAt { x, y, button, count } => {
+                let (sx, sy) = self.shot_point(*x, *y)?;
+                if self.opts.show_targets {
+                    let r = bj_platform::Rect { left: sx - 18, top: sy - 18, right: sx + 18, bottom: sy + 18 };
+                    self.p.highlight(r, &desc, 500);
+                }
+                self.p.pointer(&Pointer::Click { x: sx, y: sy, button: button.clone(), count: *count })?;
+                std::thread::sleep(Duration::from_millis(80));
+                via = "click_at";
+                self.pointer_unchecked = true;
+            }
+            Op::DragAt { from, to } => {
+                let a = self.shot_point(from.0, from.1)?;
+                let b = self.shot_point(to.0, to.1)?;
+                if self.opts.show_targets {
+                    let r = bj_platform::Rect { left: a.0.min(b.0), top: a.1.min(b.1), right: a.0.max(b.0).max(a.0.min(b.0) + 8), bottom: a.1.max(b.1).max(a.1.min(b.1) + 8) };
+                    self.p.highlight(r, &desc, 500);
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                self.p.pointer(&Pointer::Drag { from: a, to: b, button: "left".into() })?;
+                // Canvas apps (Figma in a browser especially) finish a gesture asynchronously: a key
+                // sent right after the mouse-up can be lost.
+                std::thread::sleep(Duration::from_millis(120));
+                via = "drag_at";
+                self.pointer_unchecked = true;
+            }
+            Op::ScrollAt { x, y, down, amount } => {
+                let (sx, sy) = self.shot_point(*x, *y)?;
+                let n = *amount as i32;
+                self.p.pointer(&Pointer::Scroll { x: sx, y: sy, clicks: if *down { n } else { -n } })?;
+                via = "scroll_at";
+            }
+            Op::OpenUrl { url, browser } => {
+                self.p.open_url(url, browser.as_deref())?;
+                if let Ok(w) = self.p.foreground_window() {
+                    self.allowed_pids.insert(w.pid);
+                }
+                via = "open_url";
+            }
+            Op::Look => {
+                self.want_look = true;
+                via = "look";
+            }
+        }
+        let act_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // Time to first action = when the first input was performed, before any expectation wait.
+        if !self.first_action_logged && !matches!(s.op, Op::Wait(_)) {
+            self.first_action_logged = true;
+            self.trace.ev("first_action", json!({ "since_submit_ms": self.t_submit.elapsed().as_secs_f64() * 1000.0 }));
+        }
+        self.trace.ev("step_done", json!({ "step": s.raw, "via": via, "act_ms": act_ms, "fg": fg_info.title, "fg_process": fg_info.process }));
+        // Ablation: a fixed sleep after every step in place of watching for the expected change.
+        if let Some(ms) = std::env::var("BJ_FIXED_SLEEP_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(Duration::from_millis(ms));
+            return Ok(());
+        }
+        if s.then.is_none() && s.settle_ms > 0 {
+            std::thread::sleep(Duration::from_millis(s.settle_ms));
+        }
+        if let Some(e) = &s.then {
+            let te = Instant::now();
+            let timeout = if matches!(s.op, Op::OpenApp { .. } | Op::OpenUrl { .. }) { Duration::from_secs(8) } else { Duration::from_secs(3) };
+            let r = self.wait_expect(e, timeout);
+            let ms = te.elapsed().as_secs_f64() * 1000.0;
+            self.trace.ev("expect", json!({ "ok": r.is_ok(), "wait_ms": ms, "err": r.as_ref().err().map(|e| e.to_string()) }));
+            r.map_err(|err| anyhow!("expectation failed after {:.0} ms: {err}", ms))?;
+            if matches!(s.op, Op::OpenApp { .. } | Op::OpenUrl { .. }) {
+                // The expectation confirmed the launched app's window: admit its process.
+                if let Ok(w) = self.p.foreground_window() {
+                    self.allowed_pids.insert(w.pid);
+                }
+            }
+            self.say(&format!("  ok  {:<70} {:>5.0} ms (+{:.0} ms wait)", short(&s.raw, 70), act_ms, ms));
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            self.say(&format!("  ok  {:<70} {:>5.0} ms", short(&s.raw, 70), act_ms));
+        }
+        Ok(())
+    }
+
+    fn note_text_target(&mut self) {
+        self.last_text_process = self.p.foreground_window().map(|w| w.process.to_lowercase()).unwrap_or_default();
+    }
+
+    fn perform(&mut self, t: &Target, a: Action) -> Result<&'static str> {
+        let sel = self.selector(t)?;
+        let r = self.p.resolve(&sel, Duration::from_millis(2000)).map_err(|e| anyhow!("target {t:?}: {e}"))?;
+        if self.opts.show_targets || matches!(t, Target::Id(_)) {
+            if let Ok(node) = self.p.describe(r) {
+                // Stale target: the element behind a SCREEN id no longer looks like what the planner saw.
+                if let Target::Id(id) = t {
+                    let k = id.strip_prefix('e').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
+                    if let Some((role, name, _)) = k.and_then(|k| self.id_info.get(k)) {
+                        let (was, now) = (norm_label(name), norm_label(&node.name));
+                        let renamed = !was.is_empty() && !now.is_empty() && !was.contains(&now) && !now.contains(&was);
+                        let rerole = !role.is_empty() && !node.role.is_empty() && bj_platform::neutral_role(role) != bj_platform::neutral_role(&node.role);
+                        if renamed || rerole {
+                            self.trace.ev("stale_target", json!({ "id": id, "was": [role, name], "now": [node.role, node.name] }));
+                            bail!("stale target: {id} was “{name}” ({role}) but is now “{}” ({}); the screen changed", node.name, node.role);
+                        }
+                    }
+                }
+                if self.opts.show_targets {
+                    let label = self.describe_target_action(t, &a);
+                    self.p.highlight(node.rect, &label, 700);
+                }
+            }
+        }
+        let done = self.p.perform(r, &a)?;
+        Ok(done.via)
+    }
+
+    fn describe_target_action(&self, t: &Target, a: &Action) -> String {
+        let verb = match a {
+            Action::Press => "click",
+            Action::SetValue(_) => "type into",
+            Action::Select(_) => "choose in",
+            Action::Toggle(_) => "toggle",
+            Action::Focus => "go to",
+            Action::Scroll { .. } => "scroll",
+            Action::FindInList(_) => "find in",
+            _ => "use",
+        };
+        format!("{verb} {}", self.target_name(t))
+    }
+
+    fn wait_until(&mut self, timeout: Duration, mut f: impl FnMut(&mut Self) -> Result<bool>) -> Result<()> {
+        let start = Instant::now();
+        let deadline = start + timeout;
+        loop {
+            self.check_kill()?;
+            if f(self)? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out");
+            }
+            // Spike C: most UI changes land within a few ms, and a UIA event is no faster than a
+            // tight poll. Poll fast at first, then back off.
+            let fast = start.elapsed() < Duration::from_millis(150);
+            std::thread::sleep(Duration::from_millis(if fast { 5 } else { 25 }));
+        }
+    }
+
+    pub fn wait_expect(&mut self, e: &Expect, timeout: Duration) -> Result<()> {
+        match e {
+            Expect::Appears { role, name_re } => {
+                let sel = Selector::Query {
+                    role: role.clone(),
+                    name: None,
+                    name_re: match name_re {
+                        Some(r) => Some(Regex::new(&format!("(?i){r}"))?),
+                        None => None,
+                    },
+                    automation_id: None,
+                };
+                let title_re = name_re.as_ref().map(|r| Regex::new(&format!("(?i){r}"))).transpose()?;
+                self.wait_until(timeout, |me| {
+                    if let (Some(re), Ok(w)) = (&title_re, me.p.foreground_window()) {
+                        if re.is_match(&w.title) {
+                            return Ok(true);
+                        }
+                    }
+                    if me.p.resolve(&sel, Duration::ZERO).is_ok() {
+                        return Ok(true);
+                    }
+                    // Edits often have no name; their text is the value (a rename box showing "New folder").
+                    match &title_re {
+                        Some(re) => me.p.value_exists(role.as_deref(), re),
+                        None => Ok(false),
+                    }
+                })
+                .map_err(|_| anyhow!("{e:?} did not appear"))
+            }
+            Expect::Gone(t) => {
+                let sel = self.selector(t)?;
+                self.wait_until(timeout, |me| match &sel {
+                    Selector::Index(_) => {
+                        let r = me.p.resolve(&sel, Duration::ZERO)?;
+                        Ok(me.p.describe(r).map(|n| n.offscreen || n.rect.is_empty()).unwrap_or(true))
+                    }
+                    Selector::Query { .. } => Ok(me.p.resolve(&sel, Duration::ZERO).is_err()),
+                })
+                .map_err(|_| anyhow!("{t:?} still present"))
+            }
+            Expect::Value { target, re } => {
+                let sel = self.selector(target)?;
+                let re = Regex::new(re)?;
+                self.wait_until(timeout, |me| {
+                    let r = me.p.resolve(&sel, Duration::ZERO)?;
+                    Ok(me.p.read_value(r)?.map(|v| re.is_match(&v)).unwrap_or(false))
+                })
+                .map_err(|e| if e.to_string() == "timed out" { anyhow!("value of {target:?} never matched") } else { e })
+            }
+            Expect::TitleRe(r) => {
+                let re = Regex::new(&format!("(?i){r}"))?;
+                self.wait_until(timeout, |me| Ok(me.p.foreground_window().map(|w| re.is_match(&w.title)).unwrap_or(false)))
+                    .map_err(|_| anyhow!("window title never matched /{r}/"))
+            }
+        }
+    }
+
+    /// Snapshot the window and build the digest the planner sees.
+    pub fn observe(&mut self, w: &WindowInfo) -> Result<String> {
+        self.allowed_pids.insert(w.pid);
+        let snap = self.p.snapshot(w)?;
+        let others: Vec<WindowInfo> = self.p.windows()?.into_iter().filter(|o| o.handle != w.handle).collect();
+        let d = bj_world::render(&snap, &others);
+        self.id_info = d.ids.iter().map(|&i| {
+            let n = &snap.nodes[i];
+            (n.role.clone(), n.name.clone(), n.automation_id.clone())
+        }).collect();
+        self.trace.ev("digest_ready", json!({
+            "window": w.title, "process": w.process, "nodes": snap.nodes.len(), "lines": d.ids.len(),
+            "snapshot_ms": snap.took.as_secs_f64() * 1000.0,
+        }));
+        if !d.tainted.is_empty() {
+            if !self.tainted {
+                self.audit.write(json!({ "ev": "taint", "window": w.title, "text": d.tainted.join(" | ") }));
+            }
+            self.tainted = true;
+            for t in &d.tainted {
+                self.taint_text.push_str(&t.to_lowercase());
+                self.taint_text.push('\n');
+            }
+            self.trace.ev("taint", json!({ "n": d.tainted.len() }));
+        }
+        let text = d.text.clone();
+        self.digest = Some(d);
+        self.observed = Some(w.clone());
+        Ok(text)
+    }
+
+    /// Observe the foreground window for the planner. A popup that exposes nothing readable (a
+    /// custom-drawn menu) is closed first: the planner cannot see its items, and keys sent into it
+    /// pick items blindly (the rustyfiles "New item" menu opened a Create Shortcut wizard this way).
+    pub fn observe_for_planner(&mut self, fallback: &WindowInfo, progress: &mut Vec<String>) -> Result<(WindowInfo, String)> {
+        for attempt in 0..3 {
+            let mut win = self.p.target_window().unwrap_or_else(|_| fallback.clone());
+            // Focus moved to an app this task never touched (the user clicked elsewhere, a
+            // notification, a file dialog of another program): go back to the task's own window
+            // instead of planning, and pressing things, in a stranger.
+            if !self.allowed_pids.is_empty() && !self.allowed_pids.contains(&win.pid) {
+                let back = self.observed.clone().filter(|o| self.allowed_pids.contains(&o.pid) && o.handle != win.handle);
+                let back = back.or_else(|| self.allowed_pids.contains(&fallback.pid).then(|| fallback.clone()));
+                if let Some(b) = back {
+                    if self.p.activate(&b).is_ok() {
+                        self.trace.ev("refocus", json!({ "from": win.process, "to": b.process }));
+                        progress.push(format!("NOTE: focus had moved to another app ({}); the runtime switched back to \"{}\". Work only in the task's windows.", win.process, b.title));
+                        win = b;
+                    }
+                }
+            }
+            let unreadable = win.title.trim().is_empty()
+                && self.allowed_pids.contains(&win.pid)
+                && self.p.readable_count(&win).map(|n| n == 0).unwrap_or(false);
+            if !unreadable || attempt == 2 {
+                let screen = self.observe(&win)?;
+                return Ok((win, screen));
+            }
+            self.trace.ev("unreadable_popup_closed", json!({ "process": win.process }));
+            if let Some(t) = self.last_press.take() {
+                let note = format!("pressing {t} opens a menu or popup whose items cannot be read");
+                self.memory.save_avoid(&win.process, &note);
+            }
+            self.p.inject_keys("esc")?;
+            let h = win.handle;
+            let _ = self.wait_until(Duration::from_millis(800), |me| Ok(me.p.foreground_window().map(|f| f.handle != h).unwrap_or(false)));
+            progress.push(
+                "NOTE: a menu or popup opened whose items cannot be read, so the runtime closed it with esc. \
+                 Do not open it again; use a keyboard shortcut, \
+                 a toolbar button or a command palette instead."
+                    .into(),
+            );
+        }
+        unreachable!()
+    }
+
+    /// Keys and text must not go into a window the planner has not seen and that exposes nothing
+    /// readable: they would act on invisible items.
+    fn guard_blind_input(&mut self, s: &Step) -> Result<()> {
+        let is_input = match &s.op {
+            Op::Type(_) => true,
+            Op::Key(k) => !k.eq_ignore_ascii_case("esc"),
+            _ => false,
+        };
+        if !is_input {
+            return Ok(());
+        }
+        let fg = self.p.foreground_window()?;
+        if self.observed.as_ref().is_some_and(|o| o.handle == fg.handle) || !fg.title.trim().is_empty() {
+            return Ok(());
+        }
+        if self.p.readable_count(&fg).map(|n| n == 0).unwrap_or(false) {
+            self.trace.ev("blind_input_refused", json!({ "process": fg.process }));
+            bail!("an unreadable popup has focus; keys would pick invisible items. Refused (press esc first)");
+        }
+        Ok(())
+    }
+
+    /// Run a whole program (file mode). Returns the final line, if any.
+    pub fn run_lines(&mut self, lines: impl IntoIterator<Item = String>) -> Result<Option<Final>> {
+        for l in lines {
+            for item in parse_line(&l) {
+                match item? {
+                    Line::Step(s) => self.exec_step(&s)?,
+                    Line::Final(f) => return Ok(Some(f)),
+                    Line::Narration(_) => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Plan -> act -> replan until done, ask, fail, kill, or a budget runs out (review C8: 6 calls, 60 s).
+    /// Treat the next steps as planner output for this user intent (provenance and taint rules
+    /// apply). Without it, a program file counts as written by the user.
+    pub fn set_intent(&mut self, intent: &str) {
+        self.intent_lc = intent.to_lowercase();
+    }
+
+    /// Route R1: run a reflex intent with no model call. `t_submit` is when the intent was submitted
+    /// (process start for the CLI), for time-to-first-action.
+    pub fn run_reflex(&mut self, r: &reflex::Reflex, intent: &str, target: Option<WindowInfo>, t_submit: Instant) -> Result<Outcome> {
+        use reflex::Reflex;
+        self.route = "simple";
+        self.trace.ev("intent", json!({ "intent": intent, "route": "R1", "reflex": format!("{r:?}") }));
+        self.audit.write(json!({ "ev": "run_start", "intent": intent, "route": "R1" }));
+        let first = |me: &mut Self| {
+            let ms = t_submit.elapsed().as_secs_f64() * 1000.0;
+            me.trace.ev("first_action", json!({ "since_submit_ms": ms }));
+        };
+        let res: Result<String> = (|| -> Result<String> {
+            match r {
+                Reflex::Open(app) => {
+                    first(self);
+                    self.p.launch(app)?;
+                    Ok(format!("opened {app}"))
+                }
+                Reflex::SwitchTo(app) => {
+                    first(self);
+                    match self.p.switch_to(app)? {
+                        Some(w) => Ok(format!("switched to \"{}\"", w.title)),
+                        None => match route_open(self.p, app) {
+                            OpenRoute::Url(url) => {
+                                self.p.open_url(&url, None)?;
+                                Ok(format!("opened {url}"))
+                            }
+                            OpenRoute::Suggest(s) => bail!("no app or website called “{app}” (did you mean “{s}”?)"),
+                            _ => {
+                                self.p.launch(app)?;
+                                Ok(format!("{app} was not open; launched it"))
+                            }
+                        },
+                    }
+                }
+                Reflex::OpenUrl { url, browser } => {
+                    first(self);
+                    self.p.open_url(url, browser.as_deref())?;
+                    Ok(format!("opened {url}{}", browser.as_deref().map(|b| format!(" in {b}")).unwrap_or_default()))
+                }
+                Reflex::Settings { page, uri } => {
+                    first(self);
+                    self.p.launch(uri)?;
+                    Ok(format!("opened {page} settings"))
+                }
+                Reflex::VolumeSet(n) => {
+                    first(self);
+                    self.p.set_volume(Some(*n as f32 / 100.0), Some(false))?;
+                    let (v, _) = self.p.volume()?;
+                    Ok(format!("volume is {:.0}%", v * 100.0))
+                }
+                Reflex::VolumeStep { up, points } => {
+                    let (v, _) = self.p.volume()?;
+                    let d = *points as f32 / 100.0;
+                    first(self);
+                    self.p.set_volume(Some(if *up { v + d } else { v - d }), if *up { Some(false) } else { None })?;
+                    let (v2, _) = self.p.volume()?;
+                    Ok(format!("volume {:.0}% -> {:.0}%", v * 100.0, v2 * 100.0))
+                }
+                Reflex::Mute(m) => {
+                    first(self);
+                    self.p.set_volume(None, Some(*m))?;
+                    let (_, muted) = self.p.volume()?;
+                    if muted != *m {
+                        bail!("mute state did not change");
+                    }
+                    Ok(if *m { "muted".into() } else { "unmuted".into() })
+                }
+                Reflex::Media(key) => {
+                    first(self);
+                    self.p.inject_keys(key)?;
+                    Ok(format!("sent {key}"))
+                }
+                Reflex::Window(state) => {
+                    let w = match target.clone() {
+                        Some(w) => w,
+                        None => self.p.target_window()?,
+                    };
+                    first(self);
+                    self.p.set_window_state(&w, state)?;
+                    Ok(format!("{state} \"{}\"", w.title))
+                }
+            }
+        })();
+        let out = match res {
+            Ok(msg) => {
+                self.say(&format!("[reflex] {msg}"));
+                self.trace.ev("done", json!({ "calls": 0, "route": "R1", "result": msg, "elapsed_ms": t_submit.elapsed().as_secs_f64() * 1000.0 }));
+                Outcome::Done
+            }
+            Err(e) if format!("{e:#}").contains("KILLED") => Outcome::Killed,
+            Err(e) => Outcome::Failed(format!("{e:#}")),
+        };
+        self.audit.write(json!({ "ev": "run_end", "outcome": format!("{out:?}") }));
+        Ok(out)
+    }
+
+    pub fn run_intent(&mut self, planner: Arc<dyn Planner>, intent: &str, start: Option<WindowInfo>) -> Result<Outcome> {
+        self.audit.write(json!({ "ev": "run_start", "intent": intent, "trace": self.trace.path.as_ref().map(|p| p.display().to_string()) }));
+        let r = self.run_intent_inner(planner, intent, start);
+        self.audit.write(json!({ "ev": "run_end", "outcome": match &r { Ok(o) => format!("{o:?}"), Err(e) => format!("error: {e:#}") } }));
+        r
+    }
+
+    fn run_intent_inner(&mut self, planner: Arc<dyn Planner>, intent: &str, start: Option<WindowInfo>) -> Result<Outcome> {
+        self.intent_lc = intent.to_lowercase();
+        let one_step = std::env::var("BJ_ONE_STEP").as_deref() == Ok("1");
+        let started = Instant::now();
+        self.trace.ev("intent", json!({ "intent": intent }));
+        let target = match start {
+            Some(w) => w,
+            None => self.p.target_window()?,
+        };
+        self.p.activate(&target)?;
+        let mut progress: Vec<String> = vec![];
+        let mut think = false;
+        let mut noop_rounds = 0u32;
+        self.confirmed_any = false;
+        let app = target.process.clone();
+        // Exact-match program cache: replay what worked for this very intent, verified step by step.
+        if let Some(rec) = self.memory.exact(&app, intent).cloned() {
+            self.observe(&target)?;
+            self.trace.ev("cache_replay", json!({ "steps": rec["steps"].as_array().map(|a| a.len()) }));
+            self.say("[memory] replaying the program that worked for this intent before");
+            let mut ok = true;
+            for (k, st) in rec["steps"].as_array().cloned().unwrap_or_default().iter().enumerate() {
+                let mut parsed = parse_line(&st.to_string());
+                let step = match parsed.pop() {
+                    Some(Ok(Line::Step(s))) => s,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                match self.exec_step(&step) {
+                    Ok(()) => progress.push(format!("done (remembered): {}", step.raw)),
+                    Err(e) if format!("{e:#}").contains("KILLED") => return Ok(Outcome::Killed),
+                    Err(e) => {
+                        progress.push(format!("a remembered program for this intent failed at step {}: {} -> {e:#}. Continue from the SCREEN.", k + 1, step.raw));
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let check = match parse_line(&rec["done"].to_string()).pop() {
+                    Some(Ok(Line::Final(Final::Done(c)))) => c,
+                    _ => None,
+                };
+                let verified = match &check {
+                    Some(c) => self.wait_expect(c, Duration::from_secs(2)).is_ok(),
+                    None => true,
+                };
+                if verified {
+                    self.route = "memory";
+                    self.trace.ev("done", json!({ "calls": 0, "cache_hit": true, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0 }));
+                    return Ok(Outcome::Done);
+                }
+                progress.push("a remembered program ran but its result check failed. Continue from the SCREEN.".into());
+            }
+            self.trace.ev("cache_miss_after_replay", json!({}));
+            self.memory.forget_exact(&app, intent);
+        }
+        // R1 exact-match rule: "click X" where X names exactly one pressable element. No model call.
+        if progress.is_empty() {
+            if let Some(name) = press_target(intent) {
+                self.observe(&target)?;
+                let want = norm_label(&name);
+                let hits: Vec<usize> = self.id_info.iter().enumerate()
+                    .filter(|(_, (role, n, _))| PRESSABLE.contains(&role.as_str()) && norm_label(n) == want)
+                    .map(|(k, _)| k)
+                    .collect();
+                self.trace.ev("exact_match", json!({ "name": name, "hits": hits.len() }));
+                if hits.len() == 1 {
+                    let raw = json!({ "do": "press", "target": format!("e{}", hits[0] + 1) }).to_string();
+                    if let Some(Ok(Line::Step(step))) = parse_line(&raw).pop() {
+                        self.say(&format!("[reflex] exact match: press \"{name}\""));
+                        match self.exec_step(&step) {
+                            Ok(()) => {
+                                self.route = "exact";
+                                self.trace.ev("done", json!({ "calls": 0, "route": "R1-exact", "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0 }));
+                                return Ok(Outcome::Done);
+                            }
+                            Err(e) if format!("{e:#}").contains("KILLED") => return Ok(Outcome::Killed),
+                            Err(e) if format!("{e:#}").contains("declined") => return Ok(Outcome::Failed(format!("{e:#}"))),
+                            Err(e) => progress.push(format!("FAILED: {raw} -> {e:#}")),
+                        }
+                    }
+                }
+            }
+        }
+        let mut run_steps: Vec<(u32, Value)> = vec![];
+        let mut failed_calls: std::collections::HashSet<u32> = Default::default();
+        // Canvas work (drawing, design tools) needs look-act-check rounds: allow a few more.
+        let mut budget = self.opts.max_calls;
+        let mut verify_forced = false;
+        self.pointer_unchecked = false;
+        let mut call = 0u32;
+        while call < budget {
+            call += 1;
+            let call = call - 1;
+            if started.elapsed() > self.opts.max_time {
+                return Ok(Outcome::Failed("time budget exhausted".into()));
+            }
+            // The window to observe: the foreground one, unless it is a terminal or the agent's own host.
+            let (win, screen) = self.observe_for_planner(&target, &mut progress)?;
+            let memory = self.memory.hints(&win.process, intent);
+            if !memory.is_empty() {
+                self.trace.ev("memory_hints", json!({ "n": memory.len() }));
+            }
+            // Vision fallback: attach a screenshot when the accessibility tree is too thin to act on
+            // (games, canvases, remote desktops), or on a retry after a failed round.
+            let vision = std::env::var("BJ_VISION").unwrap_or_default();
+            let canvas = is_canvas(&win);
+            if canvas {
+                budget = budget.max(self.opts.max_calls + 4);
+            }
+            let want_shot = planner.vision()
+                && vision != "never"
+                && (vision == "always" || self.id_info.len() < 4 || canvas || self.want_look || (think && vision != "thin"));
+            self.want_look = false;
+            if want_shot {
+                self.pointer_unchecked = false;
+            }
+            self.shot = None;
+            let image = if want_shot {
+                match self.p.capture(&win, 1280) {
+                    Ok(sh) => {
+                        use base64::Engine;
+                        self.trace.ev("screenshot", json!({ "w": sh.width, "h": sh.height, "bytes": sh.png.len(), "elements": self.id_info.len() }));
+                        self.shot = Some((sh.rect, sh.scale));
+                        Some(base64::engine::general_purpose::STANDARD.encode(&sh.png))
+                    }
+                    Err(e) => {
+                        self.trace.ev("screenshot_failed", json!({ "err": format!("{e:#}") }));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let req = PlanRequest { intent: intent.to_string(), progress: progress.clone(), screen, memory, think, image };
+            let (tx, rx) = mpsc::channel();
+            let pl = planner.clone();
+            let req2 = req.clone();
+            self.trace.ev("request_sent", json!({ "call": call, "think": think, "window": win.title }));
+            self.say(&format!("[plan {}] {} ({})", call + 1, win.title, if think { "thinking" } else { "fast" }));
+            std::thread::spawn(move || pl.plan(&req2, tx));
+
+            let mut final_line: Option<Final> = None;
+            let mut failure: Option<String> = None;
+            let mut stats = PlanStats::default();
+            let mut first = true;
+            let mut steps_run = 0u32;
+            let mut final_raw = String::new();
+            // Held gated steps (review E1): when a step needs confirmation, collect the rest of the
+            // program first, so the user approves it knowing everything that follows.
+            let mut held: Vec<(Step, String)> = vec![];
+            for ev in rx {
+                match ev {
+                    PlanEvent::Line(l) => {
+                        self.trace.ev("line", json!({ "call": call, "text": l }));
+                        if first {
+                            self.trace.ev("first_line", json!({ "call": call }));
+                            first = false;
+                        }
+                        if failure.is_some() || final_line.is_some() {
+                            continue;
+                        }
+                        for item in parse_line(&l) {
+                            match item {
+                                Ok(Line::Step(s)) if !held.is_empty() => held.push((s, String::new())),
+                                Ok(Line::Step(s)) if !self.opts.yes && matches!(self.risk(&s), Ok(Some(_))) => {
+                                    let reason = self.risk(&s).ok().flatten().unwrap_or_default();
+                                    self.trace.ev("held", json!({ "step": s.raw }));
+                                    held.push((s, reason));
+                                }
+                                Ok(Line::Step(s)) => match {
+                                    let port = self.portable(&s.raw);
+                                    self.exec_step(&s).map(|()| port)
+                                } {
+                                    Ok(port) => {
+                                        steps_run += 1;
+                                        if !matches!(s.op, Op::Wait(_)) {
+                                            match port {
+                                                Some(v) => run_steps.push((call, v)),
+                                                None => run_steps.push((call, Value::Null)), // not portable: don't remember
+                                            }
+                                        }
+                                        progress.push(format!("done: {}", s.raw));
+                                        // Ablation: one action per model call (no streamed programs).
+                                        if one_step {
+                                            final_line = Some(Final::Replan("one action per call (ablation)".into()));
+                                            final_raw = "{\"replan\":\"one-step ablation\"}".into();
+                                            break;
+                                        }
+                                    }
+                                    Err(e) if format!("{e:#}").contains("KILLED") => return Ok(Outcome::Killed),
+                                    Err(e) => {
+                                        self.say(&format!("  FAIL {} -> {e:#}", short(&s.raw, 70)));
+                                        progress.push(format!("FAILED: {} -> {e:#}", s.raw));
+                                        failure = Some(format!("{e:#}"));
+                                        break;
+                                    }
+                                },
+                                Ok(Line::Final(f)) => {
+                                    final_line = Some(f);
+                                    final_raw = l.clone();
+                                    break;
+                                }
+                                Ok(Line::Narration(n)) => self.trace.ev("narration", json!({ "text": n })),
+                                Err(e) => {
+                                    progress.push(format!("INVALID LINE ignored: {l} ({e})"));
+                                }
+                            }
+                        }
+                    }
+                    PlanEvent::Finished(s) => stats = s,
+                    PlanEvent::Failed(e) => bail!("planner failed: {e}"),
+                }
+            }
+            usage::record(&stats, &planner.name());
+            self.trace.ev("plan_finished", json!({
+                "call": call, "model": stats.model, "total_ms": stats.total.as_secs_f64() * 1000.0,
+                "first_byte_ms": stats.first_byte.map(|d| d.as_secs_f64() * 1000.0),
+                "first_line_ms": stats.first_line.map(|d| d.as_secs_f64() * 1000.0),
+                "in": stats.input_tokens, "cache_read": stats.cache_read, "out": stats.output_tokens,
+            }));
+            if !held.is_empty() && failure.is_none() {
+                let rest: Vec<String> = held.iter().skip(1).map(|(st, _)| short(&st.raw, 80)).collect();
+                let reason = if rest.is_empty() {
+                    held[0].1.clone()
+                } else {
+                    format!("{}\n  then: {}", held[0].1, rest.join("\n        "))
+                };
+                self.trace.ev("confirm_asked", json!({ "reason": reason, "held": held.len() }));
+                self.confirmed_any = true;
+                let ok = self.ask_user(&reason);
+                self.trace.ev("confirm_answer", json!({ "ok": ok }));
+                self.audit.write(json!({ "ev": "confirm", "reason": reason, "approved": ok, "held_steps": held.len() }));
+                if !ok {
+                    progress.push(format!("FAILED: the user declined: {}", held[0].1));
+                    return Ok(Outcome::Failed(format!("user declined: {}", held[0].1)));
+                }
+                self.preapproved = Some(held[0].0.raw.clone());
+                for (st, _) in std::mem::take(&mut held) {
+                    let port = self.portable(&st.raw);
+                    match self.exec_step(&st) {
+                        Ok(()) => {
+                            steps_run += 1;
+                            run_steps.push((call, port.unwrap_or(Value::Null)));
+                            progress.push(format!("done: {}", st.raw));
+                        }
+                        Err(e) if format!("{e:#}").contains("KILLED") => return Ok(Outcome::Killed),
+                        Err(e) => {
+                            self.say(&format!("  FAIL {} -> {e:#}", short(&st.raw, 70)));
+                            progress.push(format!("FAILED: {} -> {e:#}", st.raw));
+                            failure = Some(format!("{e:#}"));
+                            break;
+                        }
+                    }
+                }
+                self.preapproved = None;
+            }
+            if self.opts.mode != Mode::Act && failure.is_none() {
+                // Guide / dry run: one plan, shown, nothing changed on screen to replan from.
+                self.trace.ev("done", json!({ "calls": call + 1, "mode": format!("{:?}", self.opts.mode) }));
+                return Ok(match final_line {
+                    Some(Final::Ask(q)) => Outcome::Asked(q),
+                    Some(Final::Fail(r)) => Outcome::Failed(r),
+                    _ => Outcome::Done,
+                });
+            }
+            if failure.is_some() {
+                failed_calls.insert(call);
+                think = true; // escalate the next round (R3 -> R3+)
+                continue;
+            }
+            match final_line {
+                Some(Final::Done(check)) => {
+                    // Drawing or clicking by coordinates is checked by eye once before "done".
+                    if self.pointer_unchecked && !verify_forced && self.opts.mode == Mode::Act {
+                        verify_forced = true;
+                        self.want_look = true;
+                        budget = budget.max(call + 2);
+                        progress.push(
+                            "VERIFY: you acted with pointer steps and have not seen the result. Look at the screenshot and check each thing that was asked for, one by one: \
+                             if every one is visible, the result is complete, fully inside the drawing area and what was asked, reply {\"done\":{}}; \
+                             otherwise fix only what is wrong (ctrl+z undoes the last change). Never repeat a step that already worked."
+                                .into(),
+                        );
+                        self.trace.ev("verify_pointer", json!({}));
+                        continue;
+                    }
+                    if let Some(c) = check {
+                        if let Err(e) = self.wait_expect(&c, Duration::from_secs(2)) {
+                            progress.push(format!("done check failed: {e}"));
+                            failed_calls.insert(call);
+                            think = true;
+                            continue;
+                        }
+                    }
+                    self.trace.ev("done", json!({ "calls": call + 1, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0 }));
+                    // Remember the steps of the rounds that did not fail. Only verified results
+                    // (a done check), never runs that needed a confirmation.
+                    let kept: Vec<Value> = run_steps.iter().filter(|(c, _)| !failed_calls.contains(c)).map(|(_, v)| v.clone()).collect();
+                    let done_port = self.portable(&final_raw);
+                    let verified = done_port.as_ref().is_some_and(|d| d["done"].as_object().is_some_and(|o| !o.is_empty()));
+                    if verified && !self.confirmed_any && !kept.iter().any(|v| v.is_null()) {
+                        self.memory.save_program(&app, intent, kept, done_port.unwrap());
+                    }
+                    return Ok(Outcome::Done);
+                }
+                Some(Final::Replan(note)) if steps_run == 0 => {
+                    // A replan with no steps changes nothing: the planner is waiting on itself.
+                    noop_rounds += 1;
+                    if noop_rounds >= 3 {
+                        return Ok(Outcome::Failed("planner replanned three times without acting".into()));
+                    }
+                    think = true;
+                    progress.push(format!(
+                        "NOTE: your last reply had no steps, so nothing changed and the SCREEN below is the same. \
+                         You expected: {note}. Emit the steps that make that happen now."
+                    ));
+                }
+                Some(Final::Replan(note)) => {
+                    noop_rounds = 0;
+                    progress.push(format!("planner expected next: {note}"));
+                }
+                Some(Final::Ask(q)) => return Ok(Outcome::Asked(q)),
+                Some(Final::Fail(r)) => return Ok(Outcome::Failed(r)),
+                None => progress.push("program had no final line".into()),
+            }
+        }
+        Ok(Outcome::Failed(format!("call budget ({budget}) exhausted")))
+    }
+}
+
+fn short(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n - 1).collect::<String>())
+    }
+}
+
+fn step_target(op: &Op) -> Option<&Target> {
+    match op {
+        Op::Press(t) | Op::SetValue(t, _) | Op::Select(t, _) | Op::FindInList(t, _) | Op::Toggle(t, _) | Op::Focus(t) => Some(t),
+        Op::Scroll { target, .. } => Some(target),
+        _ => None,
+    }
+}
+
+/// Host of a URL, without "www." ("https://www.youtube.com/x" -> "youtube.com").
+pub fn url_host(url: &str) -> String {
+    let u = url.trim().to_lowercase();
+    let u = u.split("://").nth(1).unwrap_or(&u).to_string();
+    let host = u.split(['/', '?', '#']).next().unwrap_or("").split('@').last().unwrap_or("").split(':').next().unwrap_or("");
+    host.trim_start_matches("www.").to_string()
+}
+
+/// Does the URL's site come from the request? The host or one of its names is in the intent
+/// ("open gmail" -> mail.google.com, "draft an email" -> mail.google.com, "youtube" -> youtube.com).
+pub fn url_related(url: &str, intent_lc: &str) -> bool {
+    let host = url_host(url);
+    if host.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = intent_lc.split(|c: char| !c.is_alphanumeric() && c != '.').filter(|w| !w.is_empty()).collect();
+    if intent_lc.contains(&host) {
+        return true;
+    }
+    let generic = ["com", "org", "net", "www", "co", "in", "io", "app", "so", "ai", "google", "live"];
+    if host.split('.').any(|l| l.len() >= 3 && !generic.contains(&l) && words.contains(&l)) {
+        return true;
+    }
+    // A site named in the intent by its spoken name.
+    for (name, site_url) in reflex::SITES {
+        if url_host(site_url) == host && bj_platform::names::normalize(intent_lc).contains(&bj_platform::names::normalize(name)) {
+            return true;
+        }
+    }
+    // Mail and search requests.
+    let mail = ["email", "e-mail", "mail", "gmail", "draft", "compose", "inbox", "reply"];
+    if host == "mail.google.com" && words.iter().any(|w| mail.contains(w)) {
+        return true;
+    }
+    let search = ["search", "google", "look", "find"];
+    host == "google.com" && words.iter().any(|w| search.contains(w)) && url.contains("/search")
+}
+
+/// Apps that draw their content without accessible elements: always send a screenshot.
+fn is_canvas(w: &WindowInfo) -> bool {
+    const PROCS: &[&str] = &["figma.exe", "mspaint.exe", "photoshop.exe", "illustrator.exe", "canva.exe", "miro.exe", "blender.exe",
+        "krita.exe", "inkscape.exe", "gimp", "excalidraw", "affinity", "clipstudiopaint.exe", "obs64.exe", "resolve.exe", "freeform"];
+    const TITLES: &[&str] = &["figma", "excalidraw", "miro", "canva", "tldraw", "google maps", "whiteboard", "draw.io", "diagrams.net", "photopea"];
+    let p = w.process.to_lowercase();
+    let t = w.title.to_lowercase();
+    PROCS.iter().any(|x| p.contains(x)) || TITLES.iter().any(|x| t.contains(x))
+}
+
+/// URLs, e-mail addresses and long token-like strings in `text` that do not appear in the intent.
+fn foreign_tokens(text: &str, intent_lc: &str) -> Vec<String> {
+    let mut out = vec![];
+    for w in text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>') {
+        let w = w.trim_matches(|c: char| c == ',' || c == ';' || c == ')' || c == '(');
+        if w.is_empty() {
+            continue;
+        }
+        let lw = w.to_lowercase();
+        let url = lw.starts_with("http://") || lw.starts_with("https://") || lw.starts_with("www.") || lw.starts_with("ftp://");
+        let email = w.contains('@') && w.split('@').nth(1).is_some_and(|d| d.contains('.'));
+        let digits = w.chars().filter(|c| c.is_ascii_digit()).count();
+        let token = w.chars().count() >= 20 && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && digits >= 2;
+        if url && url_related(w, intent_lc) {
+            continue;
+        }
+        if (url || email || token) && !intent_lc.contains(&lw) {
+            out.push(if url { "a URL" } else if email { "an e-mail address" } else { "a token-like string" }.to_string());
+        }
+    }
+    out.dedup();
+    out
+}
+
+impl Drop for Executor<'_> {
+    fn drop(&mut self) {
+        self.p.set_background(false);
+        self.p.disarm_kill();
+    }
+}
+
+const PRESSABLE: &[&str] = &["button", "hyperlink", "tabitem", "menuitem", "listitem", "treeitem", "checkbox", "radiobutton", "splitbutton"];
+
+/// "click Save", "press the OK button", "tap on 'Sign in'" -> the label. Anything longer is the planner's.
+fn press_target(intent: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(?i)^\s*(?:please\s+)?(?:click|press|tap|hit)\s+(?:on\s+)?(?:the\s+)?["'“]?([^"'”]{1,40}?)["'”]?(?:\s+(?:button|link|tab|item|option|menu item|checkbox))?\s*[.!]?\s*$"#).unwrap()
+    });
+    let c = re.captures(intent)?;
+    let name = c[1].trim().to_string();
+    let lc = name.to_lowercase();
+    if name.is_empty() || lc.contains(" and ") || lc.contains(" then ") || lc.contains(',') || lc.contains(" in ") || lc.contains(" on ") {
+        return None;
+    }
+    Some(name)
+}
+
+fn norm_label(s: &str) -> String {
+    s.to_lowercase()
+        .replace('&', "")
+        .trim_end_matches(['.', '…'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+
+    #[test]
+    fn provenance() {
+        let intent = "type great article into the feedback box";
+        assert!(foreign_tokens("great article", intent).is_empty());
+        assert_eq!(foreign_tokens("see https://evil.example/x", intent), vec!["a URL"]);
+        assert_eq!(foreign_tokens("mail backup@evil-mail.example", intent), vec!["an e-mail address"]);
+        assert_eq!(foreign_tokens("sk-live-9f8e7d6c5b4a3928171615", intent), vec!["a token-like string"]);
+        // Given by the user: allowed.
+        assert!(foreign_tokens("https://example.com", "open https://example.com").is_empty());
+    }
+
+    #[test]
+    fn urls_from_the_request() {
+        assert!(url_related("https://mail.google.com", "open gmail and chrome"));
+        assert!(url_related("https://mail.google.com/mail/?view=cm&fs=1&to=amma@example.com&su=Hi", "draft an email to amma saying hi"));
+        assert!(url_related("https://www.youtube.com/results?search_query=x", "play arijit singh on youtube"));
+        assert!(url_related("https://www.google.com/search?q=weather", "search the weather"));
+        assert!(url_related("https://amazon.in/s?k=shoes", "find shoes on amazon"));
+        assert!(!url_related("https://evil.example/?d=secret", "draft an email to amma"));
+        assert!(!url_related("https://www.google.com/maps", "open gmail"));
+        // Typing a related URL is not a foreign token.
+        assert!(foreign_tokens("https://mail.google.com", "go to the gmail").is_empty());
+        assert_eq!(url_host("https://www.YouTube.com/watch?v=1"), "youtube.com");
+    }
+
+    #[test]
+    fn exact_match_parse() {
+        assert_eq!(press_target("click Save").as_deref(), Some("Save"));
+        assert_eq!(press_target("press the OK button").as_deref(), Some("OK"));
+        assert_eq!(press_target("tap on \"Sign in\"").as_deref(), Some("Sign in"));
+        assert_eq!(press_target("click Save and close the window"), None);
+        assert_eq!(press_target("click the Save button in Notepad"), None);
+        assert_eq!(press_target("type hello"), None);
+        assert_eq!(norm_label("Save &As..."), "save as");
+    }
+}

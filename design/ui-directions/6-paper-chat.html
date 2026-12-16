@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>bungeejump · 6 · Paper Chat</title>
+<style>:root{--ease:cubic-bezier(.2,.8,.2,1);--sans:"Instrument Sans",sans-serif;--mono:"Cascadia Mono",Consolas,monospace;--teal:#38D6BE;--tealInk:#0A7A69}
+*{box-sizing:border-box;margin:0}
+body{font-family:var(--sans);padding:36px 40px;width:1440px}
+.board-title{font:600 13px var(--mono);letter-spacing:.02em;margin-bottom:6px;opacity:.75}
+.board-sub{font:400 15px var(--sans);margin-bottom:26px;max-width:880px;opacity:.85}
+.stage{display:flex;gap:40px;align-items:flex-start}
+.win{width:900px;height:640px;border-radius:8px;overflow:hidden;display:flex;flex-direction:column;position:relative}
+.caps{margin-left:auto;display:flex;height:100%;align-self:stretch}.caps span{width:46px;display:grid;place-items:center;opacity:.6}
+.tile{width:20px;height:20px;border-radius:5px;background:var(--teal);display:grid;place-items:center;flex:none}
+.bars{display:flex;flex-direction:column;gap:22px;padding-top:6px}
+.bars h4{font:600 12px var(--mono);margin-bottom:8px;opacity:.7}
+.btn{font:600 13px var(--sans);border-radius:16px;height:32px;padding:0 14px;display:inline-flex;align-items:center;transition:transform .15s var(--ease)}
+.btn:hover{transform:translateY(-1px)}.btn:active{transform:translateY(1px) scale(.985)}
+.m2{font:400 12px var(--mono);opacity:.55}
+.note{font:400 13px var(--sans);max-width:440px;line-height:1.5;margin-top:10px;opacity:.85}
+.caret{display:inline-block;width:3px;background:var(--teal);margin-left:3px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+</style><script>// The logo as a live visualiser: drop, then rebounds whose height follows the voice level.
+function wavePath(w, h, amp, phase, mode) {
+  // geometry from the logo (256 grid): drop x=44, baseline 118, radii 40/26/16, dot r15; scaled to w x h box
+  const s = Math.min(w / 200, h / 150), ox = (w - 190 * s) / 2 - 32 * s, oy = (h - 142 * s) / 2 - 28 * s;
+  const X = x => ox + x * s, Y = y => oy + y * s;
+  const k = i => {
+    if (mode === 'idle') return 1;
+    if (mode === 'travel') return 0.55 + 0.45 * Math.sin(phase * 6 - i * 1.3);
+    return Math.max(0.25, Math.min(1.25, amp * (1 - i * 0.12) + 0.2 * Math.sin(phase * 9 + i)));
+  };
+  const r = [40, 26, 16], base = 118;
+  let d = `M${X(44)} ${Y(40)} V${Y(base)}`;
+  let x = 44, dir = [0, 1, 0];
+  r.forEach((ri, i) => { d += ` A${ri * s} ${ri * s * k(i)} 0 0 ${dir[i]} ${X(x + 2 * ri)} ${Y(base)}`; x += 2 * ri; });
+  return { d, dot: [X(208), Y(base)], s };
+}
+function mountWaves() {
+  document.querySelectorAll('svg[data-wave]').forEach(svg => {
+    const w = +svg.getAttribute('width'), h = +svg.getAttribute('height');
+    const mode = svg.dataset.wave, col = svg.dataset.color || 'currentColor', sw = +(svg.dataset.stroke || 24);
+    svg.innerHTML = `<path fill="none" stroke="${col}" stroke-linecap="round" stroke-linejoin="round"/><circle fill="${col}"/>`;
+    const p = svg.querySelector('path'), c = svg.querySelector('circle');
+    const t0 = performance.now();
+    function frame(t) {
+      const ph = (t - t0) / 1000, amp = 0.55 + 0.45 * Math.abs(Math.sin(ph * 2.3) * Math.sin(ph * 5.1 + 1));
+      const g = wavePath(w, h, amp, ph, mode);
+      p.setAttribute('d', g.d); p.setAttribute('stroke-width', sw * g.s);
+      c.setAttribute('cx', g.dot[0]); c.setAttribute('cy', g.dot[1]); c.setAttribute('r', 15 * g.s * (sw / 24));
+      if (mode !== 'idle') requestAnimationFrame(frame);
+    }
+    frame(t0 + 700);
+  });
+}
+addEventListener('DOMContentLoaded', mountWaves);
+</script>
+<style>
+:root{--ground:#FFFFFF;--soft:#F3F6F5;--line:#E6ECEA;--ink:#0E1513;--muted:#56655F;--faint:#8C9994}
+body{background:#cfd6d3;color:var(--ink)}
+.win{background:var(--ground);border:1px solid #c3ccc8;box-shadow:0 30px 70px rgba(20,40,34,.22)}
+.top{height:50px;display:flex;align-items:center;padding-left:20px;gap:10px;font:600 14px var(--sans);border-bottom:1px solid var(--line)}
+.top .pill{margin-left:14px;font:500 12px var(--sans);color:var(--muted);background:var(--soft);border-radius:12px;padding:4px 10px}
+.thread{flex:1;padding:24px 120px 0;display:flex;flex-direction:column;gap:16px;overflow:hidden}
+.day{align-self:center;font:500 12px var(--sans);color:var(--faint)}
+.me{align-self:flex-end;max-width:420px;background:var(--ink);color:#fff;border-radius:18px 18px 4px 18px;padding:10px 15px;font:500 15px/1.4 var(--sans)}
+.me small{display:block;font:400 11px var(--mono);opacity:.5;margin-top:3px;text-align:right}
+.it{align-self:flex-start;max-width:520px;display:flex;gap:12px}
+.av{width:28px;height:28px;border-radius:8px;background:var(--teal);display:grid;place-items:center;flex:none}
+.it .b{font:400 15px/1.45 var(--sans)}
+.chips{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.chip{font:500 12.5px var(--sans);border:1px solid var(--line);border-radius:14px;padding:4px 10px;color:var(--muted);display:flex;gap:6px;align-items:center}
+.chip.ok{color:var(--tealInk);background:#E8F8F4;border-color:#CDEFE6}
+.card{margin-top:10px;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.card .h{padding:10px 14px;font:600 13.5px var(--sans);background:var(--soft);display:flex;gap:8px}
+.card .c{padding:12px 14px;font:400 14px/1.5 var(--sans);color:var(--muted)}
+.card .a{display:flex;gap:8px;padding:0 14px 12px}
+.yes{background:var(--ink);color:#fff}.no{border:1px solid var(--line)}
+.dock{margin:14px 120px 20px;height:54px;border-radius:27px;background:var(--soft);display:flex;align-items:center;padding:0 8px 0 18px;gap:12px}
+.dock .ph{flex:1;font:400 15px var(--sans);color:var(--faint)}
+.mic{width:40px;height:40px;border-radius:20px;background:var(--teal);display:grid;place-items:center;box-shadow:0 0 0 6px rgba(56,214,190,.2)}
+.bar{border-radius:24px;background:#fff;box-shadow:0 12px 30px rgba(20,40,34,.18);display:inline-flex;align-items:center;gap:10px;font:500 14.5px var(--sans);padding:8px 8px 8px 10px}
+.bar.tall{flex-direction:column;align-items:stretch;border-radius:18px;padding:12px;width:330px;gap:10px}
+.bar .row{display:flex;gap:10px;align-items:center}
+</style></head><body>
+<div class="board-title">6 · PAPER CHAT</div>
+<div class="board-sub">Paper as a conversation. What you said on the right, what it did on the left, with chips for each action and a card when it wants your OK. The most familiar layout for new users.</div>
+<div class="stage">
+<div class="win">
+  <div class="top"><div class="tile"><svg data-wave="idle" width="16" height="14" data-color="#0E1513" data-stroke="30"></svg></div>bungeejump<span class="pill">Haiku 5.5 · GPU speech</span><div class="caps"><span><svg width="10" height="10"><path d="M0 5.5h10" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor"/></svg></span></div></div>
+  <div class="thread">
+    <div class="day">Today</div>
+    <div class="me">Open Gmail and Chrome<small>21:04 · spoken</small></div>
+    <div class="it"><div class="av"><svg data-wave="idle" width="18" height="14" data-color="#0E1513" data-stroke="34"></svg></div><div><div class="b">Done. Gmail is open in Chrome.</div><div class="chips"><span class="chip ok">✓ Opened Chrome</span><span class="chip ok">✓ mail.google.com</span><span class="chip">0.2 s · no AI</span></div></div></div>
+    <div class="me">Draft an email to Ravi about tomorrow’s demo<small>21:05 · spoken</small></div>
+    <div class="it"><div class="av"><svg data-wave="idle" width="18" height="14" data-color="#0E1513" data-stroke="34"></svg></div><div><div class="b">Here’s the draft. Send it?</div>
+      <div class="card"><div class="h">To: Ravi Kumar · Demo tomorrow, 11:00</div><div class="c">Hi Ravi, quick note about tomorrow’s demo: we’ll start at 11 in the main room. I’ll bring the build on my laptop…</div><div class="a"><span class="btn yes">Send</span><span class="btn no">Edit in Gmail</span><span class="btn no">Discard</span></div></div></div></div>
+  </div>
+  <div class="dock"><span class="ph">Listening… or type here</span><span class="m2">Esc stop</span><span class="mic"><svg data-wave="live" width="22" height="16" data-color="#0E1513" data-stroke="34"></svg></span></div>
+</div>
+<div class="bars">
+  <div><h4>BAR · LISTENING</h4><div class="bar"><span class="av" style="width:32px;height:32px;border-radius:16px"><svg data-wave="live" width="20" height="14" data-color="#0E1513" data-stroke="34"></svg></span>Draft an email to Ra</div></div>
+  <div><h4>BAR · ASKING (grows into a card)</h4><div class="bar tall"><div class="row"><span class="av" style="width:24px;height:24px;border-radius:12px;background:#FFE3A6;font-weight:700;color:#8a5a00;font-size:12px">?</span><b style="font-weight:600">Send to Ravi?</b><span class="m2" style="margin-left:auto">3 lines</span></div><div style="font:400 13.5px/1.45 var(--sans);color:#56655F">Hi Ravi, quick note about tomorrow’s demo: we’ll start at 11…</div><div class="row"><span class="btn yes">Send</span><span class="btn no">Show</span><span class="btn no">No</span></div></div></div>
+  <div><h4>BAR · DONE</h4><div class="bar"><span class="av" style="width:32px;height:32px;border-radius:16px;background:#E2F8F3;color:#0A7A69">✓</span>Sent to Ravi<span class="m2">1.9 s</span></div></div>
+  <div class="note">The bar grows into a small card when it needs a decision, so you can say yes without opening the window.</div>
+</div></div></body></html>

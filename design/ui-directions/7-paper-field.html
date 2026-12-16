@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>bungeejump · 7 · Paper Field</title>
+<style>:root{--ease:cubic-bezier(.2,.8,.2,1);--sans:"Instrument Sans",sans-serif;--mono:"Cascadia Mono",Consolas,monospace;--teal:#38D6BE;--tealInk:#0A7A69}
+*{box-sizing:border-box;margin:0}
+body{font-family:var(--sans);padding:36px 40px;width:1440px}
+.board-title{font:600 13px var(--mono);letter-spacing:.02em;margin-bottom:6px;opacity:.75}
+.board-sub{font:400 15px var(--sans);margin-bottom:26px;max-width:880px;opacity:.85}
+.stage{display:flex;gap:40px;align-items:flex-start}
+.win{width:900px;height:640px;border-radius:8px;overflow:hidden;display:flex;flex-direction:column;position:relative}
+.caps{margin-left:auto;display:flex;height:100%;align-self:stretch}.caps span{width:46px;display:grid;place-items:center;opacity:.6}
+.tile{width:20px;height:20px;border-radius:5px;background:var(--teal);display:grid;place-items:center;flex:none}
+.bars{display:flex;flex-direction:column;gap:22px;padding-top:6px}
+.bars h4{font:600 12px var(--mono);margin-bottom:8px;opacity:.7}
+.btn{font:600 13px var(--sans);border-radius:16px;height:32px;padding:0 14px;display:inline-flex;align-items:center;transition:transform .15s var(--ease)}
+.btn:hover{transform:translateY(-1px)}.btn:active{transform:translateY(1px) scale(.985)}
+.m2{font:400 12px var(--mono);opacity:.55}
+.note{font:400 13px var(--sans);max-width:440px;line-height:1.5;margin-top:10px;opacity:.85}
+.caret{display:inline-block;width:3px;background:var(--teal);margin-left:3px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+</style><script>// The logo as a live visualiser: drop, then rebounds whose height follows the voice level.
+function wavePath(w, h, amp, phase, mode) {
+  // geometry from the logo (256 grid): drop x=44, baseline 118, radii 40/26/16, dot r15; scaled to w x h box
+  const s = Math.min(w / 200, h / 150), ox = (w - 190 * s) / 2 - 32 * s, oy = (h - 142 * s) / 2 - 28 * s;
+  const X = x => ox + x * s, Y = y => oy + y * s;
+  const k = i => {
+    if (mode === 'idle') return 1;
+    if (mode === 'travel') return 0.55 + 0.45 * Math.sin(phase * 6 - i * 1.3);
+    return Math.max(0.25, Math.min(1.25, amp * (1 - i * 0.12) + 0.2 * Math.sin(phase * 9 + i)));
+  };
+  const r = [40, 26, 16], base = 118;
+  let d = `M${X(44)} ${Y(40)} V${Y(base)}`;
+  let x = 44, dir = [0, 1, 0];
+  r.forEach((ri, i) => { d += ` A${ri * s} ${ri * s * k(i)} 0 0 ${dir[i]} ${X(x + 2 * ri)} ${Y(base)}`; x += 2 * ri; });
+  return { d, dot: [X(208), Y(base)], s };
+}
+function mountWaves() {
+  document.querySelectorAll('svg[data-wave]').forEach(svg => {
+    const w = +svg.getAttribute('width'), h = +svg.getAttribute('height');
+    const mode = svg.dataset.wave, col = svg.dataset.color || 'currentColor', sw = +(svg.dataset.stroke || 24);
+    svg.innerHTML = `<path fill="none" stroke="${col}" stroke-linecap="round" stroke-linejoin="round"/><circle fill="${col}"/>`;
+    const p = svg.querySelector('path'), c = svg.querySelector('circle');
+    const t0 = performance.now();
+    function frame(t) {
+      const ph = (t - t0) / 1000, amp = 0.55 + 0.45 * Math.abs(Math.sin(ph * 2.3) * Math.sin(ph * 5.1 + 1));
+      const g = wavePath(w, h, amp, ph, mode);
+      p.setAttribute('d', g.d); p.setAttribute('stroke-width', sw * g.s);
+      c.setAttribute('cx', g.dot[0]); c.setAttribute('cy', g.dot[1]); c.setAttribute('r', 15 * g.s * (sw / 24));
+      if (mode !== 'idle') requestAnimationFrame(frame);
+    }
+    frame(t0 + 700);
+  });
+}
+addEventListener('DOMContentLoaded', mountWaves);
+</script>
+<style>
+:root{--ground:#F4F6F5;--line:#E2E8E6;--ink:#0E1513;--muted:#56655F;--faint:#8C9994}
+body{background:#cfd6d3;color:var(--ink)}
+.win{background:var(--ground);border:1px solid #c3ccc8;box-shadow:0 30px 70px rgba(20,40,34,.22)}
+.field{background:var(--teal);height:330px;display:flex;flex-direction:column;padding:0 0 30px 34px;position:relative}
+.top{height:50px;display:flex;align-items:center;gap:22px;font:600 14px var(--sans)}
+.top a{font:500 13.5px var(--sans);color:rgba(14,21,19,.6)}.top a.on{color:var(--ink);text-decoration:underline;text-underline-offset:6px;text-decoration-thickness:2px}
+.big{position:absolute;right:26px;top:58px}
+.st{font:600 12px var(--mono);letter-spacing:.06em;margin-top:auto}
+.said{font:600 44px/1.04 var(--sans);font-stretch:96%;letter-spacing:-.035em;max-width:600px;margin-top:10px}
+.said .caret{height:38px;vertical-align:-4px;background:var(--ink)}
+.low{flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:0;padding:0 34px}
+.col{padding:22px 22px 0 0}
+.col+.col{padding-left:22px;border-left:1px solid var(--line)}
+.col h3{font:600 12px var(--mono);color:var(--faint);letter-spacing:.04em;margin-bottom:12px}
+.it{padding:8px 0}.it b{font:600 14.5px var(--sans);display:block}.it span{font:400 12.5px var(--sans);color:var(--muted)}
+.num{font:600 34px var(--sans);letter-spacing:-.03em}.num small{font:500 13px var(--sans);color:var(--muted);margin-left:6px;letter-spacing:0}
+.say{font:400 14px/1.9 var(--sans);color:var(--muted)}.say b{color:var(--ink);font-weight:600}
+.bar{height:48px;border-radius:24px;display:inline-flex;align-items:center;padding:0 8px 0 16px;gap:12px;font:600 14.5px var(--sans);box-shadow:0 12px 30px rgba(20,40,34,.2)}
+.bar.t{background:var(--teal);color:var(--ink)}.bar.w{background:#fff}.bar.a{background:var(--ink);color:#fff}
+.yes{background:var(--teal);color:var(--ink)}.no{border:1px solid rgba(255,255,255,.25);color:#fff}
+</style></head><body>
+<div class="board-title">7 · PAPER FIELD</div>
+<div class="board-sub">Paper with one bold block. The top of the window is a field of the brand teal holding what you’re saying and a big live logo; below, three quiet columns: recent, today’s numbers, things to try.</div>
+<div class="stage">
+<div class="win">
+  <div class="field">
+    <div class="top" style="padding-right:0"><div class="tile" style="background:var(--ink)"><svg data-wave="idle" width="16" height="14" data-color="#38D6BE" data-stroke="30"></svg></div>bungeejump<a class="on">Now</a><a>History</a><a>Usage</a><a>Settings</a><div class="caps"><span><svg width="10" height="10"><path d="M0 5.5h10" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor"/></svg></span></div></div>
+    <svg class="big" data-wave="live" width="250" height="170" data-color="#0E1513"></svg>
+    <div class="st">● LISTENING</div>
+    <div class="said">Draft an email to Ravi about tomorrow’s <span style="white-space:nowrap">demo<span class="caret"></span></span></div>
+  </div>
+  <div class="low">
+    <div class="col"><h3>RECENT</h3><div class="it"><b>Opened Gmail</b><span>21:04 · 0.2 s</span></div><div class="it"><b>Circle in Figma</b><span>20:51 · 2.9 s</span></div><div class="it"><b>Volume to 30</b><span>20:40 · 0.1 s</span></div></div>
+    <div class="col"><h3>TODAY</h3><div class="num">50<small>requests</small></div><div class="num" style="margin-top:8px">$0.03<small>spent</small></div><div style="font:400 12.5px var(--sans);color:var(--muted);margin-top:8px">64% done without AI</div></div>
+    <div class="col"><h3>TRY SAYING</h3><div class="say">“<b>Play lo-fi</b> on YouTube”<br>“<b>Reply</b> to the last email”<br>“<b>Mute</b> for an hour”</div></div>
+  </div>
+</div>
+<div class="bars">
+  <div><h4>BAR · LISTENING</h4><div class="bar t"><svg data-wave="live" width="26" height="18" data-color="#0E1513" data-stroke="30"></svg>Open Gmail in Chr</div></div>
+  <div><h4>BAR · WORKING</h4><div class="bar w"><svg data-wave="travel" width="26" height="18" data-color="#0E1513" data-stroke="30"></svg>Opening Chrome<span class="m2">0.4 s</span></div></div>
+  <div><h4>BAR · ASKING</h4><div class="bar a">Did you mean Gmail?<span class="btn yes">Yes</span><span class="btn no">No</span></div></div>
+  <div><h4>BAR · DONE</h4><div class="bar w"><span style="color:#0A7A69">✓</span>Opened Gmail<span class="m2">0.2 s</span></div></div>
+  <div class="note">The whole capsule changes colour: teal while it hears you, white while it works, black when it needs you. Readable at a glance from across the room.</div>
+</div></div></body></html>

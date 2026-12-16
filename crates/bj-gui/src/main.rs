@@ -1,0 +1,2045 @@
+//! bungeejump desktop app.
+//!
+//! A slim always-on-top pill shows, in one line, what you are saying (live captions), what it
+//! understood and what it is doing. It asks back when it is not sure it heard you right, or before
+//! risky steps. Double-click it (or the expand button) for the full window: a field in the state's
+//! colour with the character and your words, and pages for now, history, usage and settings.
+//! Tray: show/hide, pause, quit. Ctrl+Alt+Space: listen now / pause.
+//!
+//! Motion: everything moves on springs (`motion`), the logo is a character (`mascot`), and
+//! nothing repaints once it all has settled.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod agent;
+mod icon_art;
+mod mascot;
+mod motion;
+mod ui;
+
+use agent::{AskKind, Event, HeardKind, Job, Meter, RunCfg, Shared, Source, Verify, VoiceConfig};
+use bj_exec::Mode;
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use mascot::{Mascot, Pose};
+use motion::Feel;
+use ui::{icon, Theme};
+
+/// Pill height and width range (points), and the room around it for its bounce (the window is
+/// clipped to the capsule, so the margin is never visible).
+const PILL_H: f32 = 48.0;
+const PILL_MIN: f32 = 300.0;
+const PILL_MAX: f32 = 660.0;
+const MARGIN: f32 = 5.0;
+const CAPTION_W: f32 = 46.0;
+/// Height of the full window's top row (name, tabs, caption buttons).
+const TOP_H: f32 = 54.0;
+const FULL: Vec2 = Vec2::new(940.0, 680.0);
+/// Seconds per state in `--demo`.
+const DEMO_STEP: f32 = 3.2;
+/// Visualiser history: samples per second and length.
+const LEVEL_HZ: f32 = 30.0;
+
+#[derive(Clone, PartialEq)]
+struct Settings {
+    mic: Option<String>,
+    speak: bool,
+    silence_ms: u32,
+    wake: bool,
+    /// 0 ask when unsure, 1 always ask, 2 never ask.
+    verify: u8,
+    fast_model: bool,
+    live_captions: bool,
+    takeover: bool,
+    /// 0 act, 1 guide, 2 dry run.
+    mode: u8,
+    background: bool,
+    show_targets: bool,
+    compact: bool,
+    pos: Option<(f32, f32)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            mic: None,
+            speak: true,
+            silence_ms: 450,
+            wake: false,
+            verify: 0,
+            fast_model: false,
+            live_captions: true,
+            takeover: true,
+            mode: 0,
+            background: false,
+            show_targets: true,
+            compact: true,
+            pos: None,
+        }
+    }
+}
+
+impl Settings {
+    fn load(s: Option<&dyn eframe::Storage>) -> Settings {
+        let Some(text) = s.and_then(|s| s.get_string("settings2")) else { return Settings::default() };
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let d = Settings::default();
+        let b = |k: &str, d: bool| v[k].as_bool().unwrap_or(d);
+        let n = |k: &str, d: u64| v[k].as_u64().unwrap_or(d);
+        Settings {
+            mic: v["mic"].as_str().map(String::from),
+            speak: b("speak", d.speak),
+            silence_ms: n("silence_ms", d.silence_ms as u64) as u32,
+            wake: b("wake", d.wake),
+            verify: n("verify", d.verify as u64).min(2) as u8,
+            fast_model: b("fast_model", d.fast_model),
+            live_captions: b("live_captions", d.live_captions),
+            takeover: b("takeover", d.takeover),
+            mode: n("mode", d.mode as u64).min(2) as u8,
+            background: b("background", d.background),
+            show_targets: b("show_targets", d.show_targets),
+            compact: b("compact", d.compact),
+            pos: match (v["x"].as_f64(), v["y"].as_f64()) {
+                (Some(x), Some(y)) => Some((x as f32, y as f32)),
+                _ => None,
+            },
+        }
+    }
+    fn to_json(&self) -> String {
+        serde_json::json!({
+            "mic": self.mic, "speak": self.speak, "silence_ms": self.silence_ms, "wake": self.wake, "verify": self.verify,
+            "fast_model": self.fast_model, "live_captions": self.live_captions, "takeover": self.takeover, "mode": self.mode,
+            "background": self.background, "show_targets": self.show_targets, "compact": self.compact,
+            "x": self.pos.map(|p| p.0), "y": self.pos.map(|p| p.1),
+        })
+        .to_string()
+    }
+    fn run_cfg(&self) -> RunCfg {
+        RunCfg {
+            mode: match self.mode {
+                1 => Mode::Guide,
+                2 => Mode::DryRun,
+                _ => Mode::Act,
+            },
+            background: self.background,
+            show_targets: self.show_targets,
+            verify: match self.verify {
+                1 => Verify::Always,
+                2 => Verify::Never,
+                _ => Verify::Smart,
+            },
+        }
+    }
+    /// Settings that need the voice thread restarted.
+    fn voice_key(&self) -> (Option<String>, u32, bool, bool, bool) {
+        (self.mic.clone(), self.silence_ms, self.wake, self.fast_model, self.live_captions)
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Page {
+    Now,
+    History,
+    Usage,
+    Settings,
+}
+
+struct Item {
+    id: u64,
+    intent: String,
+    source: Source,
+    state: ItemState,
+    route: &'static str,
+    total_ms: Option<u32>,
+    heard_ms: Option<u32>,
+    step: String,
+    detail: String,
+    finished: Option<Instant>,
+    created: Instant,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum ItemState {
+    Queued,
+    Working,
+    Done,
+    Failed,
+}
+
+enum TrayCmd {
+    ShowBar,
+    OpenWindow,
+    HideBar,
+    TogglePause,
+    Quit,
+}
+
+struct VoiceInfo {
+    mic: String,
+    model: String,
+    gpu: bool,
+    neural: bool,
+}
+
+/// The state the pill shows (colour and motion).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mood {
+    Idle,
+    Hearing,
+    Thinking,
+    Working,
+    Asking,
+    Done,
+    Failed,
+    Paused,
+    Problem,
+}
+
+#[derive(Clone)]
+struct Line {
+    mood: Mood,
+    text: String,
+    sub: String,
+}
+
+struct App {
+    shared: Arc<Shared>,
+    events: Receiver<Event>,
+    jobs: Sender<Job>,
+    meter: Arc<Meter>,
+    voice_stop: Arc<AtomicBool>,
+    root: std::path::PathBuf,
+    settings: Settings,
+    mics: Vec<String>,
+    page: Page,
+    input: String,
+    items: VecDeque<Item>,
+    heard: Option<(String, HeardKind, Instant)>,
+    ask: Option<(AskKind, String, Instant)>,
+    planner: Option<Result<String, String>>,
+    voice: Option<VoiceInfo>,
+    voice_error: Option<String>,
+    toast: Option<(String, Instant)>,
+    tray_rx: Receiver<TrayCmd>,
+    _tray: Option<tray_icon::TrayIcon>,
+    quitting: bool,
+    hwnd: Option<isize>,
+    style_compact: Option<bool>,
+    placed: bool,
+    theme: Theme,
+    // Pill animation state.
+    levels: VecDeque<f32>,
+    level_at: Instant,
+    shown: Option<Line>,
+    mood_since: Instant,
+    prev: Option<Line>,
+    mascot: Mascot,
+    mascot_at: Option<Pos2>,
+    mascot_due: Option<f64>,
+    page_fresh: bool,
+    region: Option<[i32; 5]>,
+    toast_gen: u64,
+    /// `--demo`: a scripted run through every state (no microphone needed).
+    demo: Option<(Instant, usize)>,
+    win_w: f32,
+    center_x: Option<f32>,
+    usage: Option<(bj_exec::usage::Summary, Instant)>,
+}
+
+fn icon_rgba(size: u32) -> Vec<u8> {
+    icon_art::render(size)
+}
+
+fn repo_root() -> std::path::PathBuf {
+    if let Ok(h) = std::env::var("BJ_HOME") {
+        return h.into();
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    for a in exe.ancestors() {
+        if a.join("models").is_dir() || a.join("bench").join("suite").is_dir() {
+            return a.to_path_buf();
+        }
+    }
+    exe.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+}
+
+fn short(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    }
+}
+
+/// "anthropic:claude-haiku-5-5" -> "Claude Haiku 5.5"
+fn pretty_model(m: &str) -> String {
+    let m = m.rsplit(':').next().unwrap_or(m).trim();
+    let Some(rest) = m.strip_prefix("claude-") else { return m.to_string() };
+    let (mut words, mut ver) = (vec!["Claude".to_string()], vec![]);
+    for p in rest.split('-') {
+        if p.chars().all(|c| c.is_ascii_digit()) {
+            if p.len() < 3 {
+                ver.push(p.to_string());
+            }
+        } else {
+            let mut c = p.chars();
+            words.push(c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default());
+        }
+    }
+    if !ver.is_empty() {
+        words.push(ver.join("."));
+    }
+    words.join(" ")
+}
+
+fn tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
+fn usd(x: f64) -> String {
+    if x == 0.0 {
+        "$0".into()
+    } else if x < 0.01 {
+        format!("${:.4}", x)
+    } else {
+        format!("${:.2}", x)
+    }
+}
+
+fn route_label(route: &str) -> &'static str {
+    match route {
+        "" => "",
+        "simple" | "exact" | "memory" => "no AI",
+        _ => "AI",
+    }
+}
+
+fn meta(it: &Item) -> String {
+    let mut m = vec![];
+    let r = route_label(it.route);
+    if !r.is_empty() {
+        m.push(r.to_string());
+    }
+    if let Some(ms) = it.total_ms {
+        m.push(format!("{:.1}s", ms as f32 / 1000.0));
+    }
+    if let Some(h) = it.heard_ms {
+        m.push(format!("understood in {h} ms"));
+    }
+    m.join("  ·  ")
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> App {
+        ui::install(&cc.egui_ctx);
+        // The .env next to the repo (API keys, provider) must be loaded before the planner starts.
+        let root = repo_root();
+        if std::env::current_dir().map(|d| !d.join(".env").exists()).unwrap_or(true) {
+            let _ = std::env::set_current_dir(&root);
+        }
+        let mut settings = Settings::load(cc.storage);
+        if open_window_flag() {
+            settings.compact = false;
+        } else if std::env::args().any(|a| a == "--bar") {
+            settings.compact = true;
+        }
+        let (etx, erx) = std::sync::mpsc::channel();
+        let (jtx, jrx) = std::sync::mpsc::channel();
+        let mute = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared {
+            busy: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            speak: AtomicBool::new(settings.speak),
+            pending: Default::default(),
+            mute: mute.clone(),
+            next_id: Default::default(),
+            ctx: cc.egui_ctx.clone(),
+            events: etx,
+            speaker: bj_voice::tts::Speaker::new(mute, true),
+            run: Mutex::new(settings.run_cfg()),
+            wake_now: AtomicBool::new(false),
+        });
+        agent::set_takeover(settings.takeover);
+        agent::spawn_agent(shared.clone(), jrx);
+        agent::spawn_hotkey(shared.clone());
+        let (tray_tx, tray_rx) = std::sync::mpsc::channel();
+        let tray = make_tray(tray_tx, cc.egui_ctx.clone());
+        let mut app = App {
+            shared,
+            events: erx,
+            jobs: jtx,
+            meter: Arc::new(Meter::default()),
+            voice_stop: Arc::new(AtomicBool::new(false)),
+            root,
+            settings,
+            mics: bj_voice::input_devices(),
+            page: start_page(),
+            input: String::new(),
+            items: VecDeque::new(),
+            heard: None,
+            ask: None,
+            planner: None,
+            voice: None,
+            voice_error: None,
+            toast: None,
+            tray_rx,
+            _tray: tray,
+            quitting: false,
+            hwnd: None,
+            style_compact: None,
+            placed: false,
+            theme: Theme::paper(),
+            levels: VecDeque::from(vec![0.0; 40]),
+            level_at: Instant::now(),
+            shown: None,
+            mood_since: Instant::now(),
+            prev: None,
+            mascot: Mascot::new(),
+            mascot_at: None,
+            mascot_due: None,
+            page_fresh: true,
+            region: None,
+            toast_gen: 0,
+            demo: std::env::args().any(|a| a == "--demo").then(|| (Instant::now(), usize::MAX)),
+            win_w: PILL_MIN + 2.0 * MARGIN,
+            center_x: None,
+            usage: None,
+        };
+        app.start_voice();
+        app
+    }
+
+    fn model_path(&self) -> Option<std::path::PathBuf> {
+        if self.settings.fast_model {
+            let d = self.root.join("models");
+            for n in ["ggml-small.en.bin", "ggml-base.en.bin"] {
+                if d.join(n).is_file() {
+                    return Some(d.join(n));
+                }
+            }
+        }
+        bj_voice::find_model(None, &self.root).ok()
+    }
+
+    fn start_voice(&mut self) {
+        self.voice_stop.store(true, Ordering::SeqCst);
+        self.voice_stop = Arc::new(AtomicBool::new(false));
+        self.meter = Arc::new(Meter::default());
+        self.voice = None;
+        self.voice_error = None;
+        let Some(model) = self.model_path() else {
+            self.voice_error = Some("No speech model: put ggml-base.en.bin in the models folder.".into());
+            return;
+        };
+        let cfg = VoiceConfig {
+            model,
+            vad_model: bj_voice::find_vad(&self.root),
+            mic: self.settings.mic.clone(),
+            silence_ms: self.settings.silence_ms,
+            wake: if self.settings.wake { bj_voice::WakeMode::WakeWord } else { bj_voice::WakeMode::Always },
+            live_captions: self.settings.live_captions,
+        };
+        agent::spawn_voice(self.shared.clone(), self.jobs.clone(), cfg, self.meter.clone(), self.voice_stop.clone());
+    }
+
+    fn submit_typed(&mut self) {
+        let intent = self.input.trim().to_string();
+        if intent.is_empty() {
+            return;
+        }
+        if self.shared.busy.load(Ordering::SeqCst) {
+            self.toast("Still working on the last request. Stop it first.");
+            return;
+        }
+        let id = self.shared.id();
+        self.push_item(id, intent.clone(), Source::Typed, None);
+        let _ = self.jobs.send(Job { id, intent, t_submit: Instant::now(), verify: None });
+        self.input.clear();
+    }
+
+    fn push_item(&mut self, id: u64, intent: String, source: Source, heard_ms: Option<u32>) {
+        self.items.push_front(Item {
+            id,
+            intent,
+            source,
+            state: ItemState::Queued,
+            route: "",
+            total_ms: None,
+            heard_ms,
+            step: String::new(),
+            detail: String::new(),
+            finished: None,
+            created: Instant::now(),
+        });
+        self.items.truncate(200);
+    }
+
+    fn toast(&mut self, s: &str) {
+        self.toast = Some((s.to_string(), Instant::now()));
+        self.toast_gen = (self.toast_gen + 1) % 8;
+    }
+
+    fn toggle_pause(&self) {
+        let p = !self.shared.paused.load(Ordering::SeqCst);
+        self.shared.paused.store(p, Ordering::SeqCst);
+    }
+
+    /// Apply edited settings right away (no Apply button).
+    fn apply(&mut self, new: Settings) {
+        let before = self.settings.clone();
+        let new = Settings { pos: before.pos, compact: before.compact, ..new };
+        if new == before {
+            return;
+        }
+        self.settings = new;
+        self.shared.speak.store(self.settings.speak, Ordering::SeqCst);
+        *self.shared.run.lock().unwrap() = self.settings.run_cfg();
+        agent::set_takeover(self.settings.takeover);
+        if self.settings.voice_key() != before.voice_key() {
+            self.start_voice();
+        }
+    }
+
+    fn set_compact(&mut self, ctx: &egui::Context, on: bool) {
+        self.settings.compact = on;
+        self.center_x = None;
+        if on {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(self.win_w, PILL_H + 2.0 * MARGIN)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            if let Some((x, y)) = self.settings.pos {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(x, y)));
+            }
+        } else {
+            // No Windows title bar: the window draws its own (caption buttons, drag strip, resize edges).
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(FULL));
+            if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(((mon.x - FULL.x) / 2.0).max(0.0), ((mon.y - FULL.y) / 2.0).max(0.0))));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // Entrance: the field sweeps down and the character bungee-jumps in.
+            self.region = Some([0; 5]);
+            self.set_region(ctx, None);
+            motion::set(ctx, egui::Id::unique("field-h"), TOP_H);
+            self.mascot.jump_in();
+            self.page_fresh = true;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    }
+
+    /// The pill never takes keyboard focus (the app you are using keeps it) and stays out of the
+    /// taskbar; the full window behaves normally.
+    #[cfg(windows)]
+    fn apply_window_style(&mut self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let (Some(h), compact) = (self.hwnd, self.settings.compact) else { return };
+        unsafe {
+            // The bar is transparent around its shape, and Windows would draw its own (tool-window)
+            // close button there: no system menu while in the bar. winit may put it back, so check.
+            let hwnd = HWND(h as *mut _);
+            let st = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let sys = WS_SYSMENU.0 as isize;
+            let want = if compact { st & !sys } else { st | sys };
+            if want != st {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, want);
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+            }
+        }
+        if self.style_compact == Some(compact) {
+            return;
+        }
+        self.style_compact = Some(compact);
+        unsafe {
+            let hwnd = HWND(h as *mut _);
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let bits = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;
+            let want = if compact { ex | bits } else { ex & !bits };
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+            // Full window: Windows 11 rounded corners, a hairline border and the system shadow, with
+            // no title bar. The pill draws its own shape and shadow, so DWM keeps out of it.
+            use windows::Win32::Graphics::Dwm::*;
+            let corner: i32 = if compact { 1 } else { 2 }; // DWMWCP_DONOTROUND / DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const _, 4);
+            let border: u32 = if compact { 0xFFFF_FFFE } else { 0x00C8_CCC3 }; // DWMWA_COLOR_NONE / COLORREF (BGR)
+            let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(34), &border as *const _ as *const _, 4);
+            let dark: i32 = 0;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &dark as *const _ as *const _, 4);
+            let m = if compact { 0 } else { 1 };
+            let margins = windows::Win32::UI::Controls::MARGINS { cxLeftWidth: m, cxRightWidth: m, cyTopHeight: m, cyBottomHeight: m };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+        }
+    }
+    #[cfg(not(windows))]
+    fn apply_window_style(&mut self) {}
+
+    fn pump(&mut self, ctx: &egui::Context) {
+        while let Ok(e) = self.events.try_recv() {
+            match e {
+                Event::AgentReady { planner, error } => {
+                    self.planner = Some(match planner {
+                        Some(p) => Ok(p),
+                        None => Err(error.unwrap_or_default()),
+                    })
+                }
+                Event::VoiceReady { mic, model, gpu, neural } => self.voice = Some(VoiceInfo { mic, model, gpu, neural }),
+                Event::VoiceError(e) => self.voice_error = Some(e),
+                Event::Heard { text, kind } => self.heard = Some((text, kind, Instant::now())),
+                Event::VoiceJob { id, intent, heard_ms } => self.push_item(id, intent, Source::Voice, Some(heard_ms)),
+                Event::Started { id } => {
+                    if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                        it.state = ItemState::Working;
+                    }
+                }
+                Event::Step { id, text } => {
+                    if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                        it.step = text;
+                    }
+                }
+                Event::Finished { id, outcome, ok, route, ms } => {
+                    if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                        it.state = if ok { ItemState::Done } else { ItemState::Failed };
+                        it.route = route;
+                        it.total_ms = (ms > 0).then_some(ms);
+                        it.detail = if ok { String::new() } else { outcome };
+                        it.finished = Some(Instant::now());
+                    }
+                    self.ask = None;
+                }
+                Event::Ask { kind, text } => {
+                    self.ask = Some((kind, text, Instant::now()));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                }
+                Event::AskDone => self.ask = None,
+                Event::Info(s) => self.toast(&s),
+                Event::UsageChanged => self.usage = None,
+            }
+        }
+        while let Ok(c) = self.tray_rx.try_recv() {
+            match c {
+                TrayCmd::ShowBar => self.set_compact(ctx, true),
+                TrayCmd::OpenWindow => self.set_compact(ctx, false),
+                TrayCmd::HideBar => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
+                TrayCmd::TogglePause => self.toggle_pause(),
+                TrayCmd::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// Mic level history for the visualiser, sampled at a fixed rate (independent of frame rate).
+    fn sample_level(&mut self) {
+        let dt = 1.0 / LEVEL_HZ;
+        let mut n = (self.level_at.elapsed().as_secs_f32() / dt) as usize;
+        if n == 0 {
+            return;
+        }
+        self.level_at = Instant::now();
+        let mut lvl = ((self.meter.level_db() + 58.0) / 40.0).clamp(0.0, 1.0);
+        if let Some((1, t)) = self.demo_step() {
+            // A speaking-like envelope: syllables over a slower phrase contour.
+            lvl = (0.35 + 0.45 * (t * 2.1).sin().abs() * (0.6 + 0.4 * (t * 11.0).sin())).clamp(0.0, 1.0);
+        }
+        n = n.min(self.levels.len());
+        for _ in 0..n {
+            self.levels.pop_front();
+            self.levels.push_back(lvl);
+        }
+    }
+
+    fn current(&self) -> Option<&Item> {
+        self.items.iter().find(|i| i.state == ItemState::Working || i.state == ItemState::Queued)
+    }
+
+    /// `--demo`: which scripted step is showing, and how far into it (seconds).
+    fn demo_step(&self) -> Option<(usize, f32)> {
+        let (t0, _) = self.demo?;
+        let t = t0.elapsed().as_secs_f32();
+        Some((((t / DEMO_STEP) as usize) % 8, t % DEMO_STEP))
+    }
+
+    fn demo_line(&self) -> Option<Line> {
+        let (step, t) = self.demo_step()?;
+        let l = |mood, text: &str, sub: &str| Some(Line { mood, text: text.into(), sub: sub.into() });
+        match step {
+            0 => l(Mood::Idle, "Listening", "try “open Gmail in Chrome”"),
+            1 => {
+                let words: Vec<&str> = "Draft an email to Ravi about tomorrow’s demo".split(' ').collect();
+                let n = ((t / 0.28) as usize + 1).min(words.len());
+                l(Mood::Hearing, &words[..n].join(" "), "")
+            }
+            2 => l(Mood::Thinking, "Draft an email to Ravi about tomorrow’s demo", ""),
+            3 => l(Mood::Working, "Draft an email to Ravi", if t < 1.3 { "opening Gmail compose…" } else { "writing the email…" }),
+            4 => l(Mood::Asking, "Send it to Ravi Kumar?", "say yes or no"),
+            5 => l(Mood::Done, "Sent the email to Ravi", "2.4s · AI"),
+            6 => l(Mood::Failed, "Book an Ola cab", "stopped: you moved the mouse"),
+            _ => l(Mood::Paused, "Paused", "click the character or press Ctrl+Alt+Space"),
+        }
+    }
+
+    fn demo_tick(&mut self) {
+        let Some((step, t)) = self.demo_step() else { return };
+        let Some((_, last)) = self.demo.as_mut() else { return };
+        if *last == step {
+            return;
+        }
+        *last = step;
+        let (intent, ok) = match step {
+            5 => ("Draft an email to Ravi about tomorrow’s demo", true),
+            6 => ("Book an Ola cab", false),
+            0 if t < 1.0 => ("Set the volume to 30", true),
+            _ => return,
+        };
+        let id = self.shared.id();
+        self.push_item(id, intent.into(), Source::Voice, Some(380));
+        if let Some(it) = self.items.front_mut() {
+            it.state = if ok { ItemState::Done } else { ItemState::Failed };
+            it.route = if ok { "plan" } else { "" };
+            it.total_ms = Some(if ok { 2400 } else { 4100 });
+            it.detail = if ok { String::new() } else { "Not done: you moved the mouse".into() };
+            it.finished = Some(Instant::now());
+        }
+    }
+
+    /// What to show now, most important first.
+    fn line(&self) -> Line {
+        if let Some(l) = self.demo_line() {
+            return l;
+        }
+        let busy = self.shared.busy.load(Ordering::SeqCst);
+        let paused = self.shared.paused.load(Ordering::SeqCst);
+        if let Some((kind, text, at)) = &self.ask {
+            let left = (if *kind == AskKind::Verify { 10 } else { 20 }) - at.elapsed().as_secs() as i64;
+            return Line { mood: Mood::Asking, text: text.clone(), sub: format!("say yes or no · {}s", left.max(0)) };
+        }
+        let partial = self.meter.partial.lock().unwrap().clone();
+        if self.meter.speech.load(Ordering::Relaxed) && !paused && !busy {
+            return Line { mood: Mood::Hearing, text: if partial.is_empty() { "Listening…".into() } else { partial }, sub: String::new() };
+        }
+        if busy {
+            if let Some(it) = self.current() {
+                let step = if it.step.is_empty() { "starting…".to_string() } else { it.step.clone() };
+                return Line { mood: Mood::Working, text: it.intent.clone(), sub: step };
+            }
+        }
+        if self.meter.thinking.load(Ordering::Relaxed) && !paused {
+            return Line { mood: Mood::Thinking, text: if partial.is_empty() { "Understanding…".into() } else { partial }, sub: String::new() };
+        }
+        if let Some(it) = self.items.front() {
+            if it.finished.is_some_and(|f| f.elapsed() < Duration::from_secs(5)) {
+                let ok = it.state == ItemState::Done;
+                let sub = if ok {
+                    let t = it.total_ms.map(|m| format!("{:.1}s", m as f32 / 1000.0)).unwrap_or_default();
+                    [t, route_label(it.route).to_string()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+                } else {
+                    it.detail.trim_start_matches("Not done: ").to_string()
+                };
+                return Line { mood: if ok { Mood::Done } else { Mood::Failed }, text: it.intent.clone(), sub };
+            }
+        }
+        if let Some((msg, at)) = &self.toast {
+            if at.elapsed() < Duration::from_secs(3) {
+                return Line { mood: Mood::Idle, text: msg.clone(), sub: String::new() };
+            }
+        }
+        if let Some((text, kind, at)) = &self.heard {
+            if at.elapsed() < Duration::from_secs(3) && *kind == HeardKind::Ignored {
+                return Line { mood: Mood::Idle, text: format!("“{}”", text.trim()), sub: "not a command".into() };
+            }
+            if at.elapsed() < Duration::from_secs(6) && *kind == HeardKind::Wake {
+                return Line { mood: Mood::Hearing, text: "Yes?".into(), sub: "say the command".into() };
+            }
+        }
+        if let Some(e) = &self.voice_error {
+            return Line { mood: Mood::Problem, text: "Voice is off".into(), sub: short(e, 70) };
+        }
+        if paused {
+            return Line { mood: Mood::Paused, text: "Paused".into(), sub: "click the character or press Ctrl+Alt+Space".into() };
+        }
+        if self.meter.dead.load(Ordering::Relaxed) {
+            return Line { mood: Mood::Problem, text: "Microphone is silent".into(), sub: "muted, or held by another app".into() };
+        }
+        if self.voice.is_none() {
+            return Line { mood: Mood::Thinking, text: "Starting…".into(), sub: "loading speech model".into() };
+        }
+        let text = if self.settings.wake { "Say “Bungee, …”" } else { "Listening" };
+        Line { mood: Mood::Idle, text: text.into(), sub: "try “open Gmail in Chrome”".into() }
+    }
+
+    fn pose(m: Mood) -> Pose {
+        match m {
+            Mood::Idle => Pose::Idle,
+            Mood::Hearing => Pose::Hearing,
+            Mood::Thinking => Pose::Thinking,
+            Mood::Working => Pose::Working,
+            Mood::Asking => Pose::Asking,
+            Mood::Done => Pose::Done,
+            Mood::Failed | Mood::Problem => Pose::Failed,
+            Mood::Paused => Pose::Paused,
+        }
+    }
+
+    /// Short state word above the caption.
+    fn status_word(&self, m: Mood) -> &'static str {
+        match m {
+            Mood::Idle if self.settings.wake => "SAY “BUNGEE”",
+            Mood::Idle => "LISTENING",
+            Mood::Hearing => "HEARING YOU",
+            Mood::Thinking => "THINKING",
+            Mood::Working => "ON IT",
+            Mood::Asking => "YOUR CALL",
+            Mood::Done => "DONE",
+            Mood::Failed => "DIDN’T WORK",
+            Mood::Problem => "NEEDS A LOOK",
+            Mood::Paused => "PAUSED",
+        }
+    }
+
+    /// The field's colour for each state: teal while it listens, amber while it works, ink when
+    /// it needs you, coral when something went wrong, grey while paused.
+    fn field_color(&self, m: Mood) -> Color32 {
+        let t = &self.theme;
+        match m {
+            Mood::Idle | Mood::Hearing | Mood::Done => t.teal,
+            Mood::Thinking => ui::mix(t.teal, Color32::WHITE, 0.32),
+            Mood::Working => t.amber,
+            Mood::Asking => t.ink,
+            Mood::Failed | Mood::Problem => t.coral,
+            Mood::Paused => t.slate,
+        }
+    }
+
+    /// The pill's (fill, text, character) colours for each state.
+    fn pill_colors(&self, m: Mood) -> (Color32, Color32, Color32) {
+        let t = &self.theme;
+        match m {
+            Mood::Hearing => (t.teal, t.ink, t.ink),
+            Mood::Thinking => (ui::mix(t.teal, Color32::WHITE, 0.62), t.ink, t.teal_ink),
+            Mood::Working => (Color32::WHITE, t.ink, Color32::from_rgb(222, 150, 20)),
+            Mood::Asking => (t.ink, t.paper_on_ink, t.teal),
+            Mood::Failed | Mood::Problem => (Color32::from_rgb(253, 231, 225), t.ink, t.red_ink),
+            Mood::Paused => (Color32::from_rgb(230, 236, 234), t.muted, t.faint),
+            Mood::Idle | Mood::Done => (Color32::WHITE, t.ink, t.teal_ink),
+        }
+    }
+
+    fn actions(m: Mood) -> &'static [Act] {
+        match m {
+            Mood::Asking => &[Act::Yes, Act::No],
+            Mood::Working => &[Act::Stop],
+            _ => &[],
+        }
+    }
+
+    fn act(&mut self, a: Act) {
+        match a {
+            Act::Yes | Act::No => {
+                self.shared.answer(a == Act::Yes);
+                self.ask = None;
+            }
+            Act::Stop => agent::stop_current(),
+        }
+    }
+
+    /// A new generation on each state change (text crossfade, buttons popping in, the
+    /// character's gesture), not on every caption word.
+    fn track(&mut self, ctx: &egui::Context, line: &Line) {
+        if self.shown.as_ref().is_none_or(|s| s.mood != line.mood) {
+            self.prev = self.shown.take();
+            self.mood_since = Instant::now();
+            motion::set(ctx, kid("line-in"), 0.0);
+            motion::set(ctx, kid("line-out"), 1.0);
+            for i in 0..3 {
+                motion::set(ctx, kid(("act", i, line.mood as u8)), 0.0);
+            }
+            match line.mood {
+                Mood::Done => motion::kick(ctx, kid("pill-y"), 150.0),
+                Mood::Failed | Mood::Problem => motion::kick(ctx, kid("shake"), -650.0),
+                _ => {}
+            }
+        }
+        self.shown = Some(line.clone());
+    }
+
+    fn step_mascot(&mut self, ctx: &egui::Context, mood: Mood) {
+        let now = ctx.input(|i| i.time);
+        let look = match (self.mascot_at, ctx.pointer_hover_pos()) {
+            (Some(c), Some(p)) => Some((p - c) / 260.0),
+            _ => None,
+        };
+        let (moving, due) = self.mascot.update(now, motion::dt(ctx), Self::pose(mood), self.levels.make_contiguous(), look, motion::reduced(ctx));
+        self.mascot_due = if moving {
+            ctx.request_repaint();
+            None
+        } else {
+            Some(due)
+        };
+    }
+
+    /// Text hand-over on a state change: the old line lifts away and is gone within ~60 ms,
+    /// then the new one rises in (a beat later, so the two never sit on top of each other).
+    fn line_springs(&self, ctx: &egui::Context) -> (f32, f32) {
+        let go = self.mood_since.elapsed() > Duration::from_millis(90);
+        if !go {
+            ctx.request_repaint();
+        }
+        let k_in = motion::animate(ctx, kid("line-in"), if go { 1.0 } else { 0.0 }, Feel::BOUNCY);
+        let out = motion::animate(ctx, kid("line-out"), 0.0, Feel::SNAPPY);
+        (k_in, motion::clamp01((out - 0.4) / 0.6))
+    }
+
+    /// Clicking the character: while paused it wakes up (listening again), otherwise it reacts.
+    fn poke_or_wake(&mut self) {
+        if self.shared.paused.load(Ordering::SeqCst) {
+            self.toggle_pause();
+        } else {
+            self.mascot.poke();
+        }
+    }
+
+    /// Button pop-in: each one a little after the one before, after a state change.
+    fn appear(&self, ctx: &egui::Context, i: usize) -> f32 {
+        let started = self.mood_since.elapsed().as_secs_f32() > 0.05 + i as f32 * 0.07;
+        if !started {
+            ctx.request_repaint();
+        }
+        motion::animate(ctx, kid(("act", i, self.shown.as_ref().map(|l| l.mood as u8).unwrap_or(0))), if started { 1.0 } else { 0.0 }, Feel::BOUNCY)
+    }
+
+    // ---------------------------------------------------------------- the pill
+
+    fn bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let t = self.theme.clone();
+        let line = self.line();
+        self.track(&ctx, &line);
+        self.step_mascot(&ctx, line.mood);
+        let (fill_t, ink_t, mark_t) = self.pill_colors(line.mood);
+        let fill = motion::color(&ctx, kid("pill-fill"), fill_t, Feel::SMOOTH);
+        let ink = motion::color(&ctx, kid("pill-ink"), ink_t, Feel::SMOOTH);
+        let mark = motion::color(&ctx, kid("pill-mark"), mark_t, Feel::SMOOTH);
+        let bad = matches!(line.mood, Mood::Failed | Mood::Problem);
+        let sub_col = if bad { t.red_ink } else { ui::alpha(ink, 0.6) };
+
+        // Width follows the text; the first time it unfurls from a circle.
+        let main_font = ui::semi(14.5);
+        let sub_font = ui::body(13.0);
+        let main_w = ui.painter().layout_no_wrap(line.text.clone(), main_font.clone(), ink).size().x;
+        let sub_w = if line.sub.is_empty() { 0.0 } else { 10.0 + ui.painter().layout_no_wrap(line.sub.clone(), sub_font.clone(), ink).size().x };
+        let acts = Self::actions(line.mood);
+        let acts_w: f32 = acts.iter().map(|a| ui::button_w(ui, a.label()) + 6.0).sum();
+        let chrome = 12.0 + 34.0 + 10.0 + 12.0 + 30.0;
+        let want = (chrome + main_w + sub_w + acts_w).clamp(PILL_MIN, PILL_MAX);
+        let w = motion::animate_from(&ctx, kid("pill-w"), PILL_H, want, Feel { stiffness: 260.0, damping: 24.0 });
+        self.fit_window(&ctx, w, want);
+
+        let full = ui.max_rect();
+        let dy = motion::animate(&ctx, kid("pill-y"), 0.0, Feel::ELASTIC).clamp(-(MARGIN - 1.0), MARGIN - 1.0);
+        let pill = Rect::from_center_size(full.center() + Vec2::new(0.0, dy), Vec2::new(w.min(full.width() - 2.0 * MARGIN), PILL_H));
+        self.set_region(&ctx, Some(pill));
+        let radius = CornerRadius::same((PILL_H / 2.0) as u8);
+        let painter = ui.painter().clone();
+        painter.rect(pill, radius, fill, Stroke::new(1.0, ui::alpha(t.ink, 0.13)), egui::StrokeKind::Inside);
+
+        // Drag anywhere on the pill; double-click opens the window.
+        let drag = ui.interact(pill, kid("pill-drag"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            self.center_x = None;
+        }
+        if drag.double_clicked() {
+            self.set_compact(&ctx, false);
+            return;
+        }
+        let inside = ctx.pointer_hover_pos().is_some_and(|p| pill.contains(p));
+        let hov = motion::animate(&ctx, kid("pill-hover"), if inside { 1.0 } else { 0.0 }, Feel::SNAPPY);
+        let shake = motion::animate(&ctx, kid("shake"), 0.0, Feel { stiffness: 620.0, damping: 11.0 });
+        let p = painter.with_clip_rect(pill.shrink(1.0));
+
+        // The character (click: poke it).
+        let mrect = Rect::from_center_size(Pos2::new(pill.left() + 12.0 + 17.0 + shake, pill.center().y), Vec2::new(34.0, 24.0));
+        self.mascot_at = Some(mrect.center());
+        self.mascot.paint(&p, mrect, mark, 1.35);
+        let mresp = ui.interact(mrect.expand(4.0), kid("pill-mascot"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if mresp.clicked() {
+            self.poke_or_wake();
+            ctx.request_repaint();
+        }
+
+        // Open-the-window button: shows on hover.
+        let ex = Rect::from_center_size(Pos2::new(pill.right() - 24.0, pill.center().y), Vec2::splat(28.0));
+        let exr = ui.interact(ex, kid("pill-expand"), Sense::click()).on_hover_text("Open the window");
+        let (eh, ep) = ui::hover_press(&ctx, kid("pill-expand-hp"), &exr);
+        if hov > 0.01 {
+            if eh > 0.01 {
+                p.circle_filled(ex.center(), 14.0 * (1.0 - 0.06 * ep), ui::alpha(ink, 0.08 * eh));
+            }
+            ui::glyph(&p, ex.center() + Vec2::new(0.0, 2.0 * (1.0 - hov)), icon::EXPAND, 12.0, ui::alpha(ink, hov * (0.6 + 0.4 * eh)));
+        }
+        if exr.clicked() {
+            self.set_compact(&ctx, false);
+            return;
+        }
+
+        // Actions, right to left before the expand slot.
+        let mut x = pill.right() - 12.0 - 30.0;
+        let mut chosen = None;
+        for (i, a) in acts.iter().enumerate().rev() {
+            let bw = ui::button_w(ui, a.label());
+            let r = Rect::from_min_size(Pos2::new(x - bw, pill.center().y - 15.0), Vec2::new(bw, 30.0));
+            x -= bw + 6.0;
+            let k = self.appear(&ctx, i);
+            let style = match (line.mood, a) {
+                (Mood::Asking, Act::Yes) => ui::Btn::Teal,
+                (Mood::Asking, _) => ui::Btn::OnField(t.paper_on_ink),
+                _ => ui::Btn::Ghost,
+            };
+            if ui::button_at(ui, r, a.label(), style, &t, &format!("pill-{}", a.label()), k).clicked() {
+                chosen = Some(*a);
+            }
+        }
+        if let Some(a) = chosen {
+            self.act(a);
+        }
+
+        // Text: live captions rise word by word; other states crossfade with a small rise.
+        let left = mrect.right() + 10.0 - shake;
+        let clip = Rect::from_min_max(Pos2::new(left, pill.top()), Pos2::new(x, pill.bottom()));
+        let tp = painter.with_clip_rect(clip.intersect(pill));
+        let (k_in, k_out) = self.line_springs(&ctx);
+        if let Some(prev) = &self.prev {
+            if k_out > 0.01 {
+                draw_line(&tp, prev, Pos2::new(left + shake, pill.center().y - 9.0 * (1.0 - k_out)), k_out, &main_font, &sub_font, clip.width(), ink, sub_col);
+            }
+        }
+        if line.mood == Mood::Hearing {
+            let ui2 = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+            let lh = main_font.size * 1.12;
+            // Lay out at the width the pill is growing to, so words don't re-wrap mid-growth;
+            // the clip reveals them as it opens. Past the widest pill, the newest line shows.
+            let text_w = main_w.min(PILL_MAX - chrome - acts_w) + 4.0;
+            ui::rising_words(&ui2, "pill", Pos2::new(left + shake, pill.center().y - lh / 2.0), text_w, &line.text, &main_font, 0.0, ui::alpha(ink, k_in.min(1.0)), 1);
+        } else {
+            draw_line(&tp, &line, Pos2::new(left + shake, pill.center().y + 9.0 * (1.0 - k_in)), k_in, &main_font, &sub_font, clip.width(), ink, sub_col);
+        }
+        let tip = if line.sub.is_empty() { line.text.clone() } else { format!("{}\n{}", line.text, line.sub) };
+        drag.on_hover_text(tip);
+    }
+
+    /// Keep the OS window just wide enough for the pill, centred where the user left it: it grows
+    /// at once (with headroom) and shrinks only after the pill has settled.
+    fn fit_window(&mut self, ctx: &egui::Context, w: f32, want: f32) {
+        let need = w.max(want).min(PILL_MAX) + 2.0 * MARGIN;
+        let grow = need > self.win_w + 0.5;
+        let settled = (w - want).abs() < 0.5;
+        let shrink = settled && need < self.win_w - 40.0;
+        if !(grow || shrink) {
+            return;
+        }
+        let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else { return };
+        let cx = *self.center_x.get_or_insert(outer.center().x);
+        let new_w = if grow { (need + 24.0).min(PILL_MAX + 2.0 * MARGIN) } else { need };
+        self.win_w = new_w;
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(new_w, PILL_H + 2.0 * MARGIN)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new((cx - new_w / 2.0).round(), outer.top())));
+    }
+
+    /// Clip the bar's window to the capsule, so nothing at all is drawn around it (no box, no
+    /// shadow halo on any wallpaper). `None` for the full window.
+    #[cfg(windows)]
+    fn set_region(&mut self, ctx: &egui::Context, shape: Option<Rect>) {
+        let ppp = ctx.pixels_per_point();
+        let want = shape.map(|r| {
+            let r = r.expand(0.5);
+            [(r.left() * ppp).floor() as i32, (r.top() * ppp).floor() as i32, (r.right() * ppp).ceil() as i32, (r.bottom() * ppp).ceil() as i32, (r.height() * ppp).round() as i32]
+        });
+        if self.region == want {
+            return;
+        }
+        let Some(h) = self.hwnd else { return };
+        self.region = want;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+        unsafe {
+            let hwnd = HWND(h as *mut _);
+            match want {
+                // The system owns the region after SetWindowRgn succeeds.
+                Some([l, t, r, b, d]) => {
+                    let rgn = CreateRoundRectRgn(l, t, r + 1, b + 1, d + 1, d + 1);
+                    SetWindowRgn(hwnd, Some(rgn), true);
+                }
+                None => {
+                    SetWindowRgn(hwnd, None, true);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    fn set_region(&mut self, _ctx: &egui::Context, _shape: Option<Rect>) {}
+
+    // ---------------------------------------------------------------- the full window
+
+    fn go(&mut self, ctx: &egui::Context, p: Page) {
+        if p == self.page {
+            return;
+        }
+        let dir = (p as i32 - self.page as i32).signum() as f32;
+        motion::set(ctx, kid("page-x"), 40.0 * dir);
+        motion::set(ctx, kid("page-a"), 0.0);
+        self.page = p;
+        self.page_fresh = true;
+        if p == Page::Usage {
+            self.usage = None;
+        }
+    }
+
+    fn full(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let t = self.theme.clone();
+        self.set_region(&ctx, None);
+        ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO, t.ground);
+        // A maximized frameless window hangs a few pixels past the screen edges: keep the UI inside.
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let rect = match (maximized, self.hwnd) {
+            (true, Some(h)) => {
+                let [l, tp, r, b] = maximized_overhang(h);
+                let ppp = ctx.pixels_per_point();
+                let m = ui.max_rect();
+                Rect::from_min_max(m.min + Vec2::new(l, tp) / ppp, m.max - Vec2::new(r, b) / ppp)
+            }
+            _ => ui.max_rect(),
+        };
+        let line = self.line();
+        self.track(&ctx, &line);
+        self.step_mascot(&ctx, line.mood);
+        let fresh = std::mem::take(&mut self.page_fresh);
+
+        // The field: tall on Now, a band on the other pages; its colour is the state.
+        let big_h = (rect.height() * 0.48).clamp(280.0, 440.0);
+        let small_h = 128.0;
+        let fh = motion::animate(&ctx, kid("field-h"), if self.page == Page::Now { big_h } else { small_h }, Feel { stiffness: 230.0, damping: 25.0 });
+        let k = ((fh - small_h) / (big_h - small_h)).clamp(0.0, 1.0);
+        let field = Rect::from_min_size(rect.min, Vec2::new(rect.width(), fh.max(TOP_H)));
+        let fill_t = self.field_color(line.mood);
+        let fill = motion::color(&ctx, kid("field-fill"), fill_t, Feel::SMOOTH);
+        let ink = motion::color(&ctx, kid("field-ink"), if ui::luma(fill_t) < 0.4 { t.paper_on_ink } else { t.ink }, Feel::SMOOTH);
+        let painter = ui.painter().clone();
+        painter.rect_filled(field, CornerRadius::ZERO, fill);
+        let fp = painter.with_clip_rect(field);
+
+        // Title strip: drag to move, double-click to maximize (added first, so widgets on it win).
+        let strip = Rect::from_min_max(rect.min, Pos2::new(rect.right() - CAPTION_W * 3.0, rect.top() + TOP_H));
+        let sr = ui.interact(strip, kid("title-strip"), Sense::click_and_drag());
+        if sr.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if sr.double_clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+
+        // Top row: tile (the character in the field colour), name, tabs.
+        let tile = Rect::from_min_size(Pos2::new(rect.left() + 26.0, rect.top() + 15.0), Vec2::splat(24.0));
+        fp.rect_filled(tile, CornerRadius::same(7), ink);
+        self.mascot.paint(&fp, tile.shrink(4.0), fill, 1.4);
+        let name = fp.text(Pos2::new(tile.right() + 10.0, tile.center().y), egui::Align2::LEFT_CENTER, "bungeejump", ui::semi(15.0), ink);
+        if let Some(i) = ui::tabs(ui, Pos2::new(name.right() + 30.0, tile.center().y), &["Now", "History", "Usage", "Settings"], self.page as usize, ink) {
+            self.go(&ctx, [Page::Now, Page::History, Page::Usage, Page::Settings][i]);
+        }
+
+        // The character: big on Now, small on the band; it glances at the pointer, click pokes it.
+        let mw = (rect.width() * 0.27).clamp(170.0, 270.0);
+        let big_m = Rect::from_center_size(Pos2::new(field.right() - 50.0 - mw / 2.0, field.top() + TOP_H + (fh - TOP_H) * 0.5 - 4.0), Vec2::new(mw, mw * 0.68));
+        let small_m = Rect::from_center_size(Pos2::new(field.right() - 110.0, field.top() + TOP_H + (small_h - TOP_H) * 0.5 - 2.0), Vec2::new(64.0, 44.0));
+        let mrect = lerp_rect(small_m, big_m, k);
+        self.mascot_at = Some(mrect.center());
+        self.mascot.paint(&fp, mrect, ink, 1.0 + 0.3 * (1.0 - k));
+        if ui.interact(mrect, kid("field-mascot"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.poke_or_wake();
+            ctx.request_repaint();
+        }
+
+        // Status, caption and actions.
+        let left = field.left() + 34.0;
+        let shake = motion::animate(&ctx, kid("shake"), 0.0, Feel { stiffness: 620.0, damping: 11.0 });
+        let (k_in, k_out) = self.line_springs(&ctx);
+        let acts = Self::actions(line.mood);
+        let bad = matches!(line.mood, Mood::Failed | Mood::Problem);
+        let sub_col = ui::alpha(ink, 0.68);
+        let mut chosen = None;
+        if k > 0.01 {
+            let text_w = (mrect.left() - 48.0 - left).max(220.0);
+            let cap_font = ui::semi(if rect.width() < 820.0 { 36.0 } else { 44.0 });
+            let lh = cap_font.size * 1.12;
+            let rows = painter.layout(line.text.clone(), cap_font.clone(), ink, text_w).rows.len().clamp(1, 3);
+            let sub_h = if line.sub.is_empty() { 0.0 } else { 28.0 };
+            let acts_h = if acts.is_empty() { 0.0 } else { 54.0 };
+            let bottom = field.bottom() - 30.0;
+            let cap_top = bottom - acts_h - sub_h - rows as f32 * lh;
+            let a = k * k;
+            let y_shift = 24.0 * (1.0 - k);
+            // Status word with a dot that breathes with your voice.
+            let lvl = self.levels.back().copied().unwrap_or(0.0);
+            let st = Pos2::new(left + shake, cap_top - 22.0 + y_shift);
+            fp.circle_filled(st + Vec2::new(3.5, 0.0), 3.5 + if line.mood == Mood::Hearing { 2.5 * lvl } else { 0.0 }, ui::alpha(ink, a));
+            let sresp = fp.text(st + Vec2::new(14.0, 0.0), egui::Align2::LEFT_CENTER, self.status_word(line.mood), ui::mono_font(12.0), ui::alpha(ink, 0.8 * a));
+            let pr = ui.interact(sresp.expand(6.0), kid("status-pause"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let pr = pr.on_hover_text(if self.shared.paused.load(Ordering::SeqCst) { "Resume listening" } else { "Pause listening" });
+            if pr.clicked() {
+                self.toggle_pause();
+            }
+            // Caption.
+            let cap_clip = fp.with_clip_rect(Rect::from_min_max(Pos2::new(left - 4.0, field.top() + TOP_H), Pos2::new(left + text_w + 8.0, field.bottom())));
+            let tracking = -cap_font.size * 0.03;
+            if let Some(prev) = &self.prev {
+                if k_out > 0.01 {
+                    let g = layout_wrapped(&painter, &prev.text, &cap_font, tracking, text_w, 3);
+                    cap_clip.galley_with_override_text_color(Pos2::new(left, cap_top - 16.0 * (1.0 - k_out) + y_shift), g, ui::alpha(ink, k_out * a));
+                }
+            }
+            if line.mood == Mood::Hearing {
+                let ui2 = ui.new_child(egui::UiBuilder::new().max_rect(field));
+                ui::rising_words(&ui2, "field", Pos2::new(left + shake, cap_top + y_shift), text_w, &line.text, &cap_font, tracking, ui::alpha(ink, a * k_in.min(1.0)), 3);
+            } else {
+                let g = layout_wrapped(&painter, &line.text, &cap_font, tracking, text_w, 3);
+                cap_clip.galley_with_override_text_color(Pos2::new(left + shake, cap_top + 18.0 * (1.0 - k_in) + y_shift), g, ui::alpha(ink, a * k_in.clamp(0.0, 1.0)));
+            }
+            if !line.sub.is_empty() {
+                let y = cap_top + rows as f32 * lh + 6.0 + 10.0 * (1.0 - k_in) + y_shift;
+                let col = if bad { ui::mix(ink, t.red_ink, 0.6) } else { sub_col };
+                let g = painter.layout(line.sub.clone(), ui::body(16.0), col, text_w);
+                cap_clip.galley_with_override_text_color(Pos2::new(left + shake, y), g, ui::alpha(col, a * k_in.clamp(0.0, 1.0)));
+            }
+            // Actions.
+            let mut x = left;
+            for (i, act) in acts.iter().enumerate() {
+                let bw = ui::button_w(ui, act.label()) + 8.0;
+                let r = Rect::from_min_size(Pos2::new(x, bottom - 36.0 + y_shift), Vec2::new(bw, 36.0));
+                x += bw + 8.0;
+                let style = match (line.mood, act) {
+                    (Mood::Asking, Act::Yes) => ui::Btn::Teal,
+                    _ => ui::Btn::OnField(ink),
+                };
+                if ui::button_at(ui, r, act.label(), style, &t, &format!("field-{}", act.label()), self.appear(&ctx, i) * a).clicked() {
+                    chosen = Some(*act);
+                }
+            }
+        }
+        if k < 0.99 {
+            // The band: one line, the status word and the caption, actions beside the character.
+            let a = (1.0 - k) * (1.0 - k);
+            let cy = field.top() + TOP_H + (small_h - TOP_H) * 0.5 - 2.0;
+            let st = fp.text(Pos2::new(left, cy), egui::Align2::LEFT_CENTER, self.status_word(line.mood), ui::mono_font(11.5), ui::alpha(ink, 0.75 * a));
+            let mut x = mrect.left() - 22.0;
+            for (i, act) in acts.iter().enumerate().rev() {
+                let bw = ui::button_w(ui, act.label());
+                let r = Rect::from_min_size(Pos2::new(x - bw, cy - 16.0), Vec2::new(bw, 32.0));
+                x -= bw + 8.0;
+                let style = match (line.mood, act) {
+                    (Mood::Asking, Act::Yes) => ui::Btn::Teal,
+                    _ => ui::Btn::OnField(ink),
+                };
+                if ui::button_at(ui, r, act.label(), style, &t, &format!("band-{}", act.label()), self.appear(&ctx, i) * a).clicked() {
+                    chosen = Some(*act);
+                }
+            }
+            let tl = st.right() + 16.0;
+            let clip = Rect::from_min_max(Pos2::new(tl, field.top() + TOP_H), Pos2::new(x - 8.0, field.bottom()));
+            draw_line(&fp.with_clip_rect(clip), &line, Pos2::new(tl + shake, cy + 8.0 * (1.0 - k_in)), a * k_in.clamp(0.0, 1.0), &ui::semi(17.0), &ui::body(14.0), clip.width(), ink, sub_col);
+        }
+        if let Some(a) = chosen {
+            self.act(a);
+        }
+
+        // Paper: the page, sliding in from the side it came from.
+        let mut content = Rect::from_min_max(Pos2::new(rect.left(), field.bottom()), rect.max).shrink2(Vec2::new(34.0, 0.0));
+        content.min.y += 22.0;
+        content.max.y -= 22.0;
+        if content.width() > 1100.0 {
+            let x = content.center().x;
+            content = Rect::from_min_max(Pos2::new(x - 550.0, content.top()), Pos2::new(x + 550.0, content.bottom()));
+        }
+        let px = motion::animate(&ctx, kid("page-x"), 0.0, Feel::SMOOTH);
+        let pa = motion::animate(&ctx, kid("page-a"), 1.0, Feel::SMOOTH).clamp(0.0, 1.0);
+        if content.height() > 40.0 {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(content.translate(Vec2::new(px, 0.0))), |ui| {
+                ui.set_clip_rect(Rect::from_min_max(Pos2::new(rect.left(), field.bottom()), rect.max));
+                ui.multiply_opacity(pa);
+                match self.page {
+                    Page::Now => self.now_page(ui, fresh),
+                    Page::History => self.history_page(ui),
+                    Page::Usage => self.usage_page(ui, fresh),
+                    Page::Settings => self.settings_page(ui),
+                }
+            });
+        }
+
+        // Toast: an ink capsule that rises from the bottom.
+        if let Some((msg, at)) = &self.toast {
+            let age = at.elapsed().as_secs_f32();
+            if age < 3.2 {
+                let k = motion::animate_from(&ctx, kid(("toast", self.toast_gen)), 0.0, if age < 2.8 { 1.0 } else { 0.0 }, Feel::BOUNCY);
+                if age > 2.8 {
+                    ctx.request_repaint();
+                }
+                let g = painter.layout_no_wrap(msg.clone(), ui::body(14.0), t.paper_on_ink);
+                let center = Pos2::new(rect.center().x, rect.bottom() - 40.0 + 16.0 * (1.0 - k));
+                let r = Rect::from_center_size(center, g.size() + Vec2::new(36.0, 20.0));
+                let a = k.clamp(0.0, 1.0);
+                painter.rect_filled(r, CornerRadius::same((r.height() / 2.0) as u8), ui::alpha(t.ink, a));
+                painter.galley_with_override_text_color(r.center() - g.size() / 2.0, g, ui::alpha(t.paper_on_ink, a));
+            }
+        }
+
+        self.window_chrome(ui, rect, maximized, ink);
+    }
+
+    /// Minimize / maximize / close drawn in the app, and resize edges (the window has no Windows frame).
+    fn window_chrome(&mut self, ui: &mut egui::Ui, rect: Rect, maximized: bool, ink: Color32) {
+        let ctx = ui.ctx().clone();
+        let top_right = Pos2::new(rect.right(), rect.top());
+        let buttons = [
+            (icon::MINIMIZE, "Minimize", false),
+            (if maximized { icon::RESTORE } else { icon::MAXIMIZE }, if maximized { "Restore" } else { "Maximize" }, false),
+            (icon::CLOSE, "Close (keeps listening in the bar)", true),
+        ];
+        for (i, (g, tip, danger)) in buttons.into_iter().enumerate() {
+            let r = Rect::from_min_size(Pos2::new(top_right.x - CAPTION_W * (3 - i) as f32, top_right.y), Vec2::new(CAPTION_W, 40.0));
+            if ui::caption_button(ui, r, g, danger, ink, ["min", "max", "close"][i]).on_hover_text(tip).clicked() {
+                match i {
+                    0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    1 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)),
+                    _ => self.set_compact(&ctx, true),
+                }
+            }
+        }
+        if maximized {
+            return;
+        }
+        use egui::viewport::ResizeDirection as D;
+        let (e, c) = (5.0, 12.0);
+        let zones = [
+            (Rect::from_min_max(rect.min, Pos2::new(rect.left() + c, rect.top() + c)), D::NorthWest, egui::CursorIcon::ResizeNwSe),
+            (Rect::from_min_max(Pos2::new(rect.right() - c, rect.bottom() - c), rect.max), D::SouthEast, egui::CursorIcon::ResizeNwSe),
+            (Rect::from_min_max(Pos2::new(rect.right() - e, rect.top()), Pos2::new(rect.right(), rect.top() + e)), D::NorthEast, egui::CursorIcon::ResizeNeSw),
+            (Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - c), Pos2::new(rect.left() + c, rect.bottom())), D::SouthWest, egui::CursorIcon::ResizeNeSw),
+            (Rect::from_min_max(Pos2::new(rect.left() + c, rect.top()), Pos2::new(rect.right() - CAPTION_W * 3.0, rect.top() + e)), D::North, egui::CursorIcon::ResizeVertical),
+            (Rect::from_min_max(Pos2::new(rect.left() + c, rect.bottom() - e), Pos2::new(rect.right() - c, rect.bottom())), D::South, egui::CursorIcon::ResizeVertical),
+            (Rect::from_min_max(Pos2::new(rect.left(), rect.top() + c), Pos2::new(rect.left() + e, rect.bottom() - c)), D::West, egui::CursorIcon::ResizeHorizontal),
+            (Rect::from_min_max(Pos2::new(rect.right() - e, rect.top() + 40.0), Pos2::new(rect.right(), rect.bottom() - c)), D::East, egui::CursorIcon::ResizeHorizontal),
+        ];
+        let pressed = ctx.input(|i| i.pointer.primary_pressed());
+        for (n, (r, dir, cursor)) in zones.into_iter().enumerate() {
+            let resp = ui.interact(r, kid(("resize", n)), Sense::drag()).on_hover_cursor(cursor);
+            if pressed && resp.hovered() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- pages
+
+    fn today_usage(&mut self) -> bj_exec::usage::Summary {
+        if self.usage.as_ref().is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(15)) {
+            self.usage = Some((bj_exec::usage::summary(), Instant::now()));
+        }
+        self.usage.as_ref().map(|u| u.0.clone()).unwrap_or_default()
+    }
+
+    /// Now: recent requests, today's numbers, things to try, and the command box.
+    fn now_page(&mut self, ui: &mut egui::Ui, fresh: bool) {
+        let t = self.theme.clone();
+        let ctx = ui.ctx().clone();
+        let area = ui.max_rect();
+        let cmd = Rect::from_min_max(Pos2::new(area.left(), area.bottom() - 46.0), area.max);
+        let cols = Rect::from_min_max(area.min, Pos2::new(area.right(), cmd.top() - 18.0));
+        let p = ui.painter().clone();
+        let cw = cols.width() / 3.0;
+        let col = |i: usize| Rect::from_min_max(Pos2::new(cols.left() + cw * i as f32 + if i > 0 { 24.0 } else { 0.0 }, cols.top()), Pos2::new(cols.left() + cw * (i + 1) as f32 - 12.0, cols.bottom()));
+        for i in 1..3 {
+            p.vline(cols.left() + cw * i as f32, cols.top()..=cols.bottom(), Stroke::new(1.0, t.line));
+        }
+        let caps = |r: Rect, s: &str| {
+            p.text(r.left_top(), egui::Align2::LEFT_TOP, s, ui::mono_font(11.0), t.faint);
+        };
+
+        // Recent.
+        let c0 = col(0);
+        caps(c0, "RECENT");
+        let rows = (((c0.height() - 26.0) / 46.0).floor() as usize).max(1);
+        if self.items.is_empty() {
+            p.text(c0.left_top() + Vec2::new(0.0, 30.0), egui::Align2::LEFT_TOP, "Nothing yet", ui::semi(14.5), t.ink);
+            p.text(c0.left_top() + Vec2::new(0.0, 50.0), egui::Align2::LEFT_TOP, "What you ask shows up here.", ui::body(12.5), t.muted);
+        }
+        for (i, it) in self.items.iter().take(rows).enumerate() {
+            let slot = kid(("recent", it.id % 32));
+            let target = c0.top() + 26.0 + i as f32 * 46.0;
+            if ui::slot_changed(&ctx, slot.with("id"), it.id) {
+                motion::set(&ctx, slot.with("y"), target - 16.0);
+                motion::set(&ctx, slot.with("in"), 0.0);
+            }
+            let y = motion::animate(&ctx, slot.with("y"), target, Feel::BOUNCY);
+            let a = motion::animate(&ctx, slot.with("in"), 1.0, Feel::SMOOTH).clamp(0.0, 1.0);
+            let dot = match it.state {
+                ItemState::Done => t.teal_ink,
+                ItemState::Failed => t.red_ink,
+                ItemState::Working => t.amber,
+                ItemState::Queued => t.faint,
+            };
+            let pulse = if it.state == ItemState::Working { 1.0 + 0.35 * ((ctx.input(|i| i.time) * 6.0).sin() as f32) } else { 1.0 };
+            p.circle_filled(Pos2::new(c0.left() + 4.0, y + 10.0), 3.5 * pulse, ui::alpha(dot, a));
+            let clip = p.with_clip_rect(c0);
+            let title = clip.layout(it.intent.clone(), ui::semi(14.5), t.ink, c0.width() - 18.0);
+            let title = if title.rows.len() > 1 { clip.layout_no_wrap(short(&it.intent, 34), ui::semi(14.5), t.ink) } else { title };
+            clip.galley_with_override_text_color(Pos2::new(c0.left() + 16.0, y), title, ui::alpha(t.ink, a));
+            let mut m = vec![ago(it.created)];
+            if !it.detail.is_empty() {
+                m.push(short(it.detail.trim_start_matches("Not done: "), 30));
+            } else if it.state == ItemState::Working && !it.step.is_empty() {
+                m.push(short(&it.step, 30));
+            } else {
+                let x = meta(it);
+                if !x.is_empty() {
+                    m.push(x);
+                }
+            }
+            clip.text(Pos2::new(c0.left() + 16.0, y + 20.0), egui::Align2::LEFT_TOP, m.join(" · "), ui::body(12.5), ui::alpha(if it.state == ItemState::Failed { t.red_ink } else { t.muted }, a));
+        }
+        if self.items.iter().any(|i| i.state == ItemState::Working) {
+            ctx.request_repaint();
+        }
+
+        // Today.
+        let c1 = col(1);
+        caps(c1, "TODAY");
+        let s = self.today_usage();
+        let n = ui::count(&ctx, kid("n-cmds"), self.items.len() as f32, fresh).round();
+        let big = p.text(c1.left_top() + Vec2::new(0.0, 24.0), egui::Align2::LEFT_TOP, format!("{n}"), ui::semi(34.0), t.ink);
+        p.text(Pos2::new(big.right() + 8.0, big.bottom() - 8.0), egui::Align2::LEFT_BOTTOM, if n == 1.0 { "command" } else { "commands" }, ui::body(13.0), t.muted);
+        let spent = ui::count(&ctx, kid("n-usd"), s.today.usd as f32, fresh);
+        let big2 = p.text(c1.left_top() + Vec2::new(0.0, 72.0), egui::Align2::LEFT_TOP, usd(spent as f64), ui::semi(34.0), t.ink);
+        p.text(Pos2::new(big2.right() + 8.0, big2.bottom() - 8.0), egui::Align2::LEFT_BOTTOM, "spent", ui::body(13.0), t.muted);
+        let ai = s.today.calls;
+        p.text(c1.left_top() + Vec2::new(0.0, 124.0), egui::Align2::LEFT_TOP, if ai == 0 { "No AI used yet today".to_string() } else { format!("{ai} needed the AI · {} tokens", tokens(s.today.tokens())) }, ui::body(12.5), t.muted);
+
+        // Try saying: click one to put it in the command box.
+        let c2 = col(2);
+        caps(c2, "TRY SAYING");
+        let examples = ["Open Gmail in Chrome", "Set the volume to 30", "Draft an email to Ravi", "Open Paint and draw a circle"];
+        for (i, ex) in examples.iter().enumerate() {
+            let r = Rect::from_min_size(c2.left_top() + Vec2::new(0.0, 24.0 + i as f32 * 30.0), Vec2::new(c2.width(), 26.0));
+            if r.bottom() > c2.bottom() {
+                break;
+            }
+            let resp = ui.interact(r, kid(("try", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let h = motion::animate(&ctx, kid(("try-h", i)), if resp.hovered() { 1.0 } else { 0.0 }, Feel::SNAPPY);
+            let g = p.layout_no_wrap(format!("“{ex}”"), ui::body(14.0), t.ink);
+            let gw = g.size().x;
+            p.galley_with_override_text_color(Pos2::new(r.left() + 4.0 * h, r.center().y - g.size().y / 2.0), g, ui::mix(t.muted, t.ink, 0.55 + 0.45 * h));
+            if h > 0.01 {
+                ui::glyph(&p, Pos2::new(r.left() + gw + 14.0 + 4.0 * h, r.center().y + 1.0), '\u{E72A}', 11.0, ui::alpha(t.teal_ink, h));
+            }
+            if resp.clicked() {
+                self.input = ex.to_string();
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("cmd-edit")));
+            }
+        }
+
+        // Command box.
+        let busy = self.shared.busy.load(Ordering::SeqCst);
+        let mut submit = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cmd), |ui| {
+            submit = ui::command_box(ui, &mut self.input, busy, &t);
+        });
+        if submit {
+            self.submit_typed();
+        }
+    }
+
+    /// History: every request this session, newest first.
+    fn history_page(&mut self, ui: &mut egui::Ui) {
+        let t = self.theme.clone();
+        let ctx = ui.ctx().clone();
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            let n = self.items.len();
+            ui::label_caps(ui, &format!("this session · {n} {}", if n == 1 { "request" } else { "requests" }), &t);
+            if n > 0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui::link(ui, "Clear", &t).clicked() {
+                        clear = true;
+                    }
+                });
+            }
+        });
+        if clear {
+            self.items.clear();
+            self.toast("History cleared");
+        }
+        ui.add_space(10.0);
+        if self.items.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(90.0, 62.0), Sense::hover());
+                self.mascot.paint(ui.painter(), r, t.line2, 1.2);
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("Nothing yet").font(ui::semi(16.0)).color(t.ink));
+                ui.label(egui::RichText::new("Say something like “open Gmail in Chrome”.").size(13.5).color(t.muted));
+            });
+            return;
+        }
+        let row_h = 60.0;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let w = ui.available_width();
+            let (area, _) = ui.allocate_exact_size(Vec2::new(w, row_h * self.items.len() as f32 + 2.0), Sense::hover());
+            let p = ui.painter().clone();
+            p.rect(area, CornerRadius::same(14), t.sheet, Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
+            let now = ctx.input(|i| i.time);
+            let clip = ui.clip_rect();
+            for (i, it) in self.items.iter().enumerate() {
+                let slot = kid(("hist", it.id % 256));
+                let target = area.top() + 1.0 + i as f32 * row_h;
+                if target > clip.bottom() + 200.0 {
+                    break;
+                }
+                if ui::slot_changed(&ctx, slot.with("id"), it.id) {
+                    motion::set(&ctx, slot.with("y"), target - if i == 0 { 20.0 } else { 0.0 });
+                    motion::set(&ctx, slot.with("in"), if i == 0 { 0.0 } else { 1.0 });
+                }
+                let y = motion::animate(&ctx, slot.with("y"), target, Feel::BOUNCY);
+                let a = motion::animate(&ctx, slot.with("in"), 1.0, Feel::SMOOTH).clamp(0.0, 1.0);
+                let r = Rect::from_min_size(Pos2::new(area.left() + 1.0, y), Vec2::new(area.width() - 2.0, row_h));
+                let resp = ui.interact(r, slot.with("r"), Sense::hover());
+                let h = motion::animate(&ctx, slot.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, Feel::SNAPPY);
+                if h > 0.01 {
+                    p.rect_filled(r.shrink2(Vec2::new(6.0, 4.0)), CornerRadius::same(10), ui::alpha(t.ground, h));
+                }
+                if i > 0 {
+                    p.hline((r.left() + 20.0)..=(r.right() - 20.0), r.top(), Stroke::new(1.0, ui::alpha(t.line, a)));
+                }
+                let (dot, word) = match it.state {
+                    ItemState::Done => (t.teal_ink, "done"),
+                    ItemState::Failed => (t.red_ink, "not done"),
+                    ItemState::Working => (t.amber_ink, "working"),
+                    ItemState::Queued => (t.faint, "queued"),
+                };
+                let pulse = if it.state == ItemState::Working { 1.0 + 0.35 * (now * 6.0).sin() as f32 } else { 1.0 };
+                p.circle_filled(Pos2::new(r.left() + 24.0, r.top() + 22.0), 4.0 * pulse, ui::alpha(dot, a));
+                let tx = r.left() + 42.0 + 3.0 * h;
+                let right = p.text(Pos2::new(r.right() - 20.0, r.top() + 22.0), egui::Align2::RIGHT_CENTER, ago(it.created), ui::mono_font(11.5), ui::alpha(t.faint, a));
+                let tc = p.with_clip_rect(Rect::from_min_max(Pos2::new(tx, r.top()), Pos2::new(right.left() - 16.0, r.bottom())));
+                tc.text(Pos2::new(tx, r.top() + 22.0), egui::Align2::LEFT_CENTER, &it.intent, ui::semi(14.5), ui::alpha(t.ink, a));
+                let mut sub = vec![word.to_string()];
+                if it.source == Source::Voice {
+                    sub.push("spoken".into());
+                }
+                if it.state == ItemState::Working && !it.step.is_empty() {
+                    sub.push(it.step.clone());
+                }
+                if !it.detail.is_empty() {
+                    sub.push(it.detail.trim_start_matches("Not done: ").to_string());
+                }
+                let m = meta(it);
+                if !m.is_empty() {
+                    sub.push(m);
+                }
+                tc.text(Pos2::new(tx, r.top() + 41.0), egui::Align2::LEFT_CENTER, sub.join(" · "), ui::body(12.5), ui::alpha(if it.state == ItemState::Failed { t.red_ink } else { t.muted }, a));
+            }
+            if self.items.iter().any(|i| i.state == ItemState::Working) {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn usage_page(&mut self, ui: &mut egui::Ui, fresh: bool) {
+        let t = self.theme.clone();
+        let ctx = ui.ctx().clone();
+        let s = self.today_usage();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui::sheet(ui, &t, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 34.0;
+                    let money = ui::count(&ctx, kid("u-usd"), s.month.usd as f32, fresh);
+                    let reqs = ui::count(&ctx, kid("u-req"), s.month.calls as f32, fresh).round() as u64;
+                    let toks = ui::count(&ctx, kid("u-tok"), s.month.tokens() as f32, fresh).round() as u64;
+                    for (v, l, size) in [(usd(money as f64), "last 30 days", 40.0), (reqs.to_string(), "AI requests", 28.0), (tokens(toks), "tokens", 28.0)] {
+                        ui.vertical(|ui| {
+                            ui.add_space(40.0 - size);
+                            ui.label(egui::RichText::new(v).font(ui::semi(size)).color(t.ink));
+                            ui.label(egui::RichText::new(l).size(12.5).color(t.muted));
+                        });
+                    }
+                });
+                ui.add_space(18.0);
+                ui::bar_chart(ui, &s.daily, &t, fresh, |i, (tok, c)| {
+                    let day = match s.daily.len() - 1 - i {
+                        0 => "Today".to_string(),
+                        1 => "Yesterday".to_string(),
+                        n => format!("{n} days ago"),
+                    };
+                    format!("{day}\n{} tokens · {}", tokens(*tok), usd(*c))
+                });
+            });
+            ui.add_space(14.0);
+            ui::sheet(ui, &t, |ui| {
+                let cols = 4.0;
+                let w = (ui.available_width() / cols).floor();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (label, tot) in [("today", &s.today), ("7 days", &s.week), ("30 days", &s.month), ("all time", &s.all)] {
+                        ui.allocate_ui(Vec2::new(w, 84.0), |ui| {
+                            ui.set_width(w - 12.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui::label_caps(ui, label, &t);
+                                ui.label(egui::RichText::new(usd(tot.usd)).font(ui::semi(20.0)).color(t.ink));
+                                let n = tot.calls;
+                                ui.label(egui::RichText::new(format!("{n} {}", if n == 1 { "request" } else { "requests" })).size(12.0).color(t.muted));
+                                ui.label(egui::RichText::new(format!("{} tokens", tokens(tot.tokens()))).size(12.0).color(t.muted));
+                            });
+                        });
+                    }
+                });
+            });
+            ui.add_space(14.0);
+            ui::sheet(ui, &t, |ui| {
+                ui::label_caps(ui, "by model", &t);
+                ui.add_space(6.0);
+                if s.models.is_empty() {
+                    ui.label(egui::RichText::new("No AI requests yet. Simple commands (open, volume, media, websites) never use the AI.").color(t.muted));
+                    return;
+                }
+                egui::Grid::new("models").num_columns(5).spacing([30.0, 10.0]).show(ui, |ui| {
+                    for h in ["Model", "Requests", "Input", "Output", "Cost"] {
+                        ui.label(egui::RichText::new(h).size(12.0).color(t.faint));
+                    }
+                    ui.end_row();
+                    for (m, tot) in &s.models {
+                        ui.label(egui::RichText::new(pretty_model(m)).font(ui::semi(13.5)).color(t.ink));
+                        ui.label(egui::RichText::new(tot.calls.to_string()).font(ui::mono_font(12.5)).color(t.muted));
+                        ui.label(egui::RichText::new(format!("{} (+{} cached)", tokens(tot.input), tokens(tot.cache_read))).font(ui::mono_font(12.5)).color(t.muted));
+                        ui.label(egui::RichText::new(tokens(tot.output)).font(ui::mono_font(12.5)).color(t.muted));
+                        ui.label(egui::RichText::new(if tot.unpriced == tot.calls { "free".into() } else { usd(tot.usd) }).font(ui::mono_font(12.5)).color(t.ink));
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(format!("Average AI reply {:.1} s. Costs are estimates from list prices; speech recognition runs on this PC and is free.", s.all.avg_ms / 1000.0)).size(12.0).color(t.faint));
+            });
+            ui.add_space(12.0);
+            if ui::link(ui, "Reset usage history", &t).clicked() {
+                let _ = bj_exec::usage::clear();
+                self.usage = None;
+                self.toast("Usage history cleared");
+            }
+            ui.add_space(20.0);
+        });
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        let t = self.theme.clone();
+        let mut s = self.settings.clone();
+        let mut toast = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui::label_caps(ui, "Listening", &t);
+            ui.add_space(6.0);
+            ui::sheet(ui, &t, |ui| {
+                let mic_now = self.voice.as_ref().map(|v| short(&v.mic, 40)).unwrap_or_default();
+                ui::row(ui, "Microphone", &mic_now, &t, |ui| {
+                    let cur = s.mic.clone().unwrap_or_else(|| "System default".into());
+                    egui::ComboBox::from_id_salt("mic").selected_text(short(&cur, 30)).width(240.0).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut s.mic, None, "System default");
+                        for m in &self.mics {
+                            ui.selectable_value(&mut s.mic, Some(m.clone()), m.as_str());
+                        }
+                    });
+                });
+                ui::divider(ui, &t);
+                ui::row(ui, "Wake word", "Only act on sentences that start with “Bungee”", &t, |ui| {
+                    ui::toggle(ui, &mut s.wake, &t);
+                });
+                ui::divider(ui, &t);
+                ui::row(ui, "Check what it heard", "Ask “Did you say …?” before acting", &t, |ui| {
+                    ui::segmented(ui, &mut s.verify, &["When unsure", "Always", "Never"], &t);
+                });
+                ui::divider(ui, &t);
+                ui::row(ui, "Live captions", "Show your words while you speak (GPU)", &t, |ui| {
+                    ui::toggle(ui, &mut s.live_captions, &t);
+                });
+                ui::divider(ui, &t);
+                ui::row(ui, "End of sentence", "The pause that ends a command; shorter is faster", &t, |ui| {
+                    ui.add(egui::Slider::new(&mut s.silence_ms, 250..=900).suffix(" ms"));
+                });
+                ui::divider(ui, &t);
+                ui::row(ui, "Small speech model", "For PCs without an NVIDIA GPU (less accurate)", &t, |ui| {
+                    ui::toggle(ui, &mut s.fast_model, &t);
+                });
+                ui::divider(ui, &t);
+                ui::row(ui, "Spoken replies", "Read questions and errors aloud", &t, |ui| {
+                    ui::toggle(ui, &mut s.speak, &t);
+                });
+            });
+            ui.add_space(20.0);
+            ui::label_caps(ui, "Doing", &t);
+            ui.add_space(6.0);
+            ui::sheet(ui, &t, |ui| {
+                ui::row(ui, "Mode", "Guide points at what to click; Dry run only shows the plan", &t, |ui| {
+                    ui::segmented(ui, &mut s.mode, &["Do it", "Guide me", "Dry run"], &t);
+                });
+                ui::divider(ui, &t);
+                ui::row(ui, "Outline targets", "Flash what it is about to click", &t, |ui| {
+                    ui::toggle(ui, &mut s.show_targets, &t);
+                });
+                ui::divider(ui, &t);
+                ui::row(ui, "Stop when I take over", "Using the mouse or keyboard stops the task", &t, |ui| {
+                    ui::toggle(ui, &mut s.takeover, &t);
+                });
+                ui::divider(ui, &t);
+                ui::row(ui, "Background mode", "Never move my mouse or keyboard (some steps can't run)", &t, |ui| {
+                    ui::toggle(ui, &mut s.background, &t);
+                });
+            });
+            ui.add_space(20.0);
+            ui::label_caps(ui, "About", &t);
+            ui.add_space(6.0);
+            ui::sheet(ui, &t, |ui| {
+                let planner = match &self.planner {
+                    None => "connecting…".to_string(),
+                    Some(Ok(m)) => pretty_model(m),
+                    Some(Err(e)) => format!("off ({})", short(e, 60)),
+                };
+                ui.add_space(4.0);
+                ui::kv(ui, "AI planner", &planner, &t);
+                if let Some(v) = &self.voice {
+                    let model = v.model.trim_start_matches("ggml-").trim_end_matches(".bin").to_string();
+                    ui::kv(ui, "Speech model", &format!("{model} on the {}", if v.gpu { "GPU" } else { "CPU" }), &t);
+                    ui::kv(ui, "Speech detector", if v.neural { "Silero (ignores noise and music)" } else { "loudness" }, &t);
+                }
+                ui::kv(ui, "Hotkey", "Ctrl+Alt+Space: listen now", &t);
+                ui::kv(ui, "AI provider", "BJ_PROVIDER and BJ_PLANNER_MODEL in .env", &t);
+                ui::kv(ui, "Animations", if motion::reduced(ui.ctx()) { "reduced (Windows setting)" } else { "on" }, &t);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui::button(ui, "Forget what it learned", ui::Btn::Ghost, &t).clicked() {
+                        let mut m = bj_exec::memory::Memory::open();
+                        toast = Some(if m.clear().is_ok() { "Memory cleared" } else { "Could not clear memory" });
+                    }
+                    if ui::button(ui, "Open logs folder", ui::Btn::Ghost, &t).clicked() {
+                        let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("bungeejump");
+                        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                    }
+                    if ui::button(ui, "Refresh microphones", ui::Btn::Ghost, &t).clicked() {
+                        toast = Some("Microphones refreshed");
+                    }
+                });
+                ui.add_space(4.0);
+            });
+            ui.add_space(16.0);
+            if ui::link(ui, "Back to the bar", &t).clicked() {
+                toast = Some("bar");
+            }
+            ui.add_space(24.0);
+        });
+        if let Some(m) = toast {
+            if m == "bar" {
+                let ctx = ui.ctx().clone();
+                self.set_compact(&ctx, true);
+            } else {
+                if m == "Microphones refreshed" {
+                    self.mics = bj_voice::input_devices();
+                }
+                self.toast(m);
+            }
+        }
+        self.apply(s);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Act {
+    Yes,
+    No,
+    Stop,
+}
+
+impl Act {
+    fn label(self) -> &'static str {
+        match self {
+            Act::Yes => "Yes",
+            Act::No => "No",
+            Act::Stop => "Stop",
+        }
+    }
+}
+
+/// `--page history|usage|settings`: open the window on that page (for screenshots and links).
+fn start_page() -> Page {
+    let args: Vec<String> = std::env::args().collect();
+    let name = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).map(|s| s.to_lowercase());
+    match name.as_deref() {
+        Some("history") => Page::History,
+        Some("usage") => Page::Usage,
+        Some("settings") => Page::Settings,
+        _ => Page::Now,
+    }
+}
+
+fn kid(k: impl std::hash::Hash + std::fmt::Debug) -> egui::Id {
+    egui::Id::unique(k)
+}
+
+fn lerp_rect(a: Rect, b: Rect, k: f32) -> Rect {
+    Rect::from_min_max(a.min + (b.min - a.min) * k, a.max + (b.max - a.max) * k)
+}
+
+/// "just now", "3 min ago", "2 h ago".
+fn ago(t: Instant) -> String {
+    match t.elapsed().as_secs() {
+        0..=44 => "just now".into(),
+        45..=3599 => format!("{} min ago", (t.elapsed().as_secs() + 30) / 60),
+        s => format!("{} h ago", s / 3600),
+    }
+}
+
+/// Wrapped text with tracking, keeping only the last `max_rows` rows.
+fn layout_wrapped(p: &egui::Painter, text: &str, font: &egui::FontId, tracking: f32, width: f32, max_rows: usize) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(text, 0.0, egui::TextFormat { font_id: font.clone(), color: Color32::WHITE, extra_letter_spacing: tracking, ..Default::default() });
+    job.wrap = egui::text::TextWrapping { max_width: width, max_rows, break_anywhere: false, overflow_character: Some('…') };
+    p.layout_job(job)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_line(p: &egui::Painter, l: &Line, left_mid: Pos2, alpha: f32, main: &egui::FontId, sub: &egui::FontId, max_w: f32, ink: Color32, sub_col: Color32) {
+    let a = alpha.clamp(0.0, 1.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&l.text, 0.0, egui::TextFormat { font_id: main.clone(), color: ui::alpha(ink, a), ..Default::default() });
+    if !l.sub.is_empty() {
+        job.append(&l.sub, 10.0, egui::TextFormat { font_id: sub.clone(), color: ui::alpha(sub_col, a), ..Default::default() });
+    }
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+    let g = p.layout_job(job);
+    p.galley(Pos2::new(left_mid.x, left_mid.y - g.size().y / 2.0), g, ink);
+}
+
+fn make_tray(tx: Sender<TrayCmd>, ctx: egui::Context) -> Option<tray_icon::TrayIcon> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    let menu = Menu::new();
+    let bar = MenuItem::new("Show the bar", true, None);
+    let window = MenuItem::new("Open the window", true, None);
+    let hide = MenuItem::new("Hide", true, None);
+    let pause = MenuItem::new("Pause / resume listening", true, None);
+    let quit = MenuItem::new("Quit bungeejump", true, None);
+    for it in [&bar, &window, &hide, &pause] {
+        menu.append(it).ok()?;
+    }
+    menu.append(&PredefinedMenuItem::separator()).ok()?;
+    menu.append(&quit).ok()?;
+    let ids = [bar.id().clone(), window.id().clone(), hide.id().clone(), pause.id().clone(), quit.id().clone()];
+    {
+        let (tx, ctx) = (tx.clone(), ctx.clone());
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+            let cmd = match ids.iter().position(|i| *i == e.id) {
+                Some(0) => TrayCmd::ShowBar,
+                Some(1) => TrayCmd::OpenWindow,
+                Some(2) => TrayCmd::HideBar,
+                Some(3) => TrayCmd::TogglePause,
+                Some(4) => TrayCmd::Quit,
+                _ => return,
+            };
+            let _ = tx.send(cmd);
+            ctx.request_repaint();
+        })));
+    }
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |e: tray_icon::TrayIconEvent| {
+        let open = matches!(e, tray_icon::TrayIconEvent::DoubleClick { .. })
+            || matches!(e, tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, .. });
+        if open {
+            let _ = tx.send(TrayCmd::ShowBar);
+            ctx.request_repaint();
+        }
+    }));
+    let n = small_icon_px();
+    let icon = tray_icon::Icon::from_rgba(icon_rgba(n), n, n).ok()?;
+    tray_icon::TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("bungeejump: just say a command").with_icon(icon).build().ok()
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump(ctx);
+        self.demo_tick();
+        self.sample_level();
+        // Closing the full window goes back to the bar; Quit (tray menu) really exits.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self._tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.settings.compact {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                self.set_compact(ctx, true);
+            }
+        }
+        if self.quitting {
+            self.voice_stop.store(true, Ordering::SeqCst);
+        }
+        // First frame: the pill goes to the top centre of the screen (or where it was left).
+        if !self.placed {
+            if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
+                self.placed = true;
+                if self.settings.compact {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(self.win_w, PILL_H + 2.0 * MARGIN)));
+                    let pos = self.settings.pos.unwrap_or(((mon.x - self.win_w) / 2.0, 4.0));
+                    let pos = (pos.0.clamp(0.0, (mon.x - 80.0).max(0.0)), pos.1.clamp(0.0, (mon.y - 40.0).max(0.0)));
+                    self.settings.pos = Some(pos);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(pos.0, pos.1)));
+                } else {
+                    self.set_compact(ctx, false);
+                }
+            }
+        }
+        if self.settings.compact {
+            if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+                self.settings.pos = Some((r.min.x, r.min.y));
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.hwnd.is_none() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = frame.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    self.hwnd = Some(w.hwnd.get());
+                    set_window_icons(w.hwnd.get());
+                }
+            }
+        }
+        self.apply_window_style();
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default_margins().frame(egui::Frame::NONE).show(ui, |ui| {
+            if self.settings.compact {
+                self.bar(ui);
+            } else {
+                self.full(ui);
+            }
+        });
+        // Repaint only while something moves: springs and the character ask for frames
+        // themselves (vsync while they move). Otherwise wake for the character's next idle
+        // gesture and for timed text (done, toasts), at most twice a second.
+        let now = ctx.input(|i| i.time);
+        let wait = self.mascot_due.map(|d| (d - now).max(0.0)).unwrap_or(0.5).min(0.5);
+        ctx.request_repaint_after(Duration::from_secs_f64(wait));
+        if std::env::var_os("BJ_TRACE_REPAINT").is_some() {
+            // Diagnostics: frames per second and what asked for them.
+            let n = ctx.cumulative_frame_nr();
+            let causes: Vec<String> = ctx.repaint_causes().iter().map(|c| c.to_string()).collect();
+            if !causes.is_empty() {
+                eprintln!("[frame {n} t={now:.2}] {}", causes.join(" | "));
+            }
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string("settings2", self.settings.to_json());
+    }
+}
+
+/// How far (in pixels) a maximized window extends past its monitor's work area on each side.
+#[cfg(windows)]
+fn maximized_overhang(h: isize) -> [f32; 4] {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    unsafe {
+        let hwnd = HWND(h as *mut _);
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return [0.0; 4];
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return [0.0; 4];
+        }
+        let w = mi.rcWork;
+        [(w.left - r.left).max(0) as f32, (w.top - r.top).max(0) as f32, (r.right - w.right).max(0) as f32, (r.bottom - w.bottom).max(0) as f32]
+    }
+}
+#[cfg(not(windows))]
+fn maximized_overhang(_h: isize) -> [f32; 4] {
+    [0.0; 4]
+}
+
+/// Taskbar and Alt+Tab icons from the exe's embedded .ico, each drawn for its exact size (a single
+/// bitmap scaled down by Windows looks soft).
+#[cfg(windows)]
+fn set_window_icons(h: isize) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        for (which, cx) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            let n = GetSystemMetrics(cx);
+            if let Ok(icon) = LoadImageW(Some(module.into()), PCWSTR(1 as _), IMAGE_ICON, n, n, LR_DEFAULTCOLOR) {
+                SendMessageW(HWND(h as *mut _), WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
+    }
+}
+#[cfg(not(windows))]
+fn set_window_icons(_h: isize) {}
+
+/// Tray icon size for this display (16 px at 100 %, 24 at 150 %, 32 at 200 %).
+fn small_icon_px() -> u32 {
+    #[cfg(windows)]
+    unsafe {
+        let n = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON);
+        if n >= 16 {
+            return n as u32;
+        }
+    }
+    32
+}
+
+/// `bungeejump --window` starts with the full window instead of the bar.
+fn open_window_flag() -> bool {
+    std::env::args().skip(1).any(|a| a == "--window" || a == "-w")
+}
+
+fn main() -> eframe::Result {
+    let icon = egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 };
+    // Read the saved layout early so the first frame already has the right shape.
+    let compact = eframe::storage_dir("bungeejump")
+        .and_then(|d| std::fs::read_to_string(d.join("app.ron")).ok())
+        .map(|s| !s.contains("\\\"compact\\\":false"))
+        .unwrap_or(true)
+        && !open_window_flag()
+        || std::env::args().any(|a| a == "--bar");
+    let vb = egui::ViewportBuilder::default().with_title("bungeejump").with_icon(Arc::new(icon)).with_transparent(true);
+    let vb = if compact {
+        vb.with_inner_size(Vec2::new(PILL_MIN + 2.0 * MARGIN, PILL_H + 2.0 * MARGIN)).with_decorations(false).with_resizable(false).with_always_on_top().with_taskbar(false)
+    } else {
+        vb.with_inner_size(FULL).with_min_inner_size([720.0, 500.0]).with_decorations(false).with_resizable(true)
+    };
+    // The app places and sizes its own window (pill or full); eframe must not restore an old size.
+    let options = eframe::NativeOptions { viewport: vb, persist_window: false, ..Default::default() };
+    eframe::run_native("bungeejump", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}

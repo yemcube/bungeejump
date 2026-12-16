@@ -1,0 +1,1149 @@
+//! Hands-free voice input for bungeejump.
+//!
+//! Pipeline (all on this PC, nothing is sent anywhere):
+//!   microphone (cpal, WASAPI) -> 16 kHz mono -> speech detector (Silero neural VAD, 32 ms frames;
+//!   adaptive energy if the Silero model is missing) -> utterance -> Whisper (whisper.cpp, GPU when
+//!   built with `cuda`) -> text + confidence -> (low confidence) second decode with beam search to
+//!   double-check -> command / wake word check.
+//!
+//! Latency after you stop talking: end-of-speech detection (`silence_ms`, 400 ms default) plus
+//! transcription (large-v3-turbo on an RTX-class GPU or base.en on CPU: ~0.1-0.3 s for a command).
+
+use anyhow::{anyhow, bail, Context, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperVadContext, WhisperVadContextParams};
+
+pub mod tts;
+
+pub const RATE: usize = 16_000;
+/// 32 ms: the frame size Silero VAD works in.
+const FRAME: usize = 512;
+const FRAME_MS: u32 = 32;
+
+/// Names Whisper writes for the wake word "Bungee".
+const WAKE: &[&str] = &["bungee", "bungie", "bungy", "bungi", "bunjee", "bunji", "bunjie", "bunge", "bungey", "bungees", "bungies", "bunjy", "bunchy", "bundgee"];
+
+/// What a transcript means for us.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// A command: "Bungee, open Spotify", or (always-on mode) "open Spotify".
+    Command(String),
+    /// "Bungee." alone: the next sentence (within a few seconds) is the command.
+    WakeOnly,
+    /// Speech that is not for us: ignored.
+    Other(String),
+}
+
+/// When speech counts as a command.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WakeMode {
+    /// No wake word: any sentence that sounds like a command ("open Spotify", "volume up").
+    Always,
+    /// Only sentences that start with "Bungee".
+    WakeWord,
+}
+
+/// Lowercase words; drops punctuation but keeps dots and colons inside words ("amazon.com", "10:30")
+/// and a trailing "%".
+pub fn norm(s: &str) -> String {
+    let chars: Vec<char> = s.to_lowercase().chars().collect();
+    let mut t = String::with_capacity(chars.len());
+    for (i, &c) in chars.iter().enumerate() {
+        let inner = (c == '.' || c == ':') && i > 0 && i + 1 < chars.len() && chars[i - 1].is_alphanumeric() && chars[i + 1].is_alphanumeric();
+        t.push(if c.is_alphanumeric() || c == '\'' || c == '%' || inner { c } else { ' ' });
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Fillers people put before a command ("hey", "please", "can you", "okay now").
+const LEAD: &[&str] = &["hey", "ok", "okay", "hi", "yo", "hello", "please", "now", "and", "so", "um", "uh", "hmm", "oh", "then", "also", "just", "kindly", "quickly", "bro", "dude"];
+const ASK: &[&[&str]] = &[&["can", "you"], &["could", "you"], &["would", "you"], &["will", "you"], &["i", "want", "you", "to"], &["i", "want", "to"], &["i", "need", "to"], &["i", "would", "like", "to"], &["i'd", "like", "to"], &["let's"], &["lets"], &["let", "us"], &["go", "ahead", "and"]];
+
+/// Words a spoken command starts with (after fillers).
+const VERBS: &[&str] = &[
+    "open", "launch", "start", "run", "close", "quit", "exit", "kill", "play", "pause", "resume", "stop", "next", "previous",
+    "skip", "mute", "unmute", "volume", "set", "turn", "increase", "decrease", "raise", "lower", "reduce", "switch", "go",
+    "show", "hide", "minimize", "minimise", "maximize", "maximise", "restore", "search", "find", "look", "google", "type",
+    "write", "enter", "click", "press", "tap", "select", "choose", "pick", "scroll", "zoom", "copy", "paste", "cut", "undo",
+    "redo", "save", "send", "reply", "forward", "call", "message", "text", "email", "mail", "create", "make", "new", "add",
+    "delete", "remove", "rename", "move", "refresh", "reload", "lock", "sleep", "shutdown", "shut", "restart", "reboot",
+    "log", "sign", "check", "read", "compute", "calculate", "in", "on", "put", "change", "enable", "disable", "connect",
+    "disconnect", "download", "upload", "share", "record", "screenshot", "capture", "navigate", "back", "reopen",
+    "bookmark", "translate", "define", "remind", "schedule", "book", "order", "fill", "clear", "empty", "sort", "filter",
+    "print", "install", "uninstall", "update", "upgrade", "edit", "draw", "insert", "format", "highlight", "bold", "italic",
+    "underline", "jump", "take", "bring", "focus", "toggle", "dim", "brighten", "brightness", "accept", "decline",
+    "answer", "join", "leave", "dismiss", "snooze", "like", "subscribe", "follow", "watch", "listen", "shuffle", "repeat",
+    "loop", "full", "fullscreen", "exit", "up", "down", "left", "right", "home", "end", "page", "tab", "window", "pin",
+    "unpin", "split", "dock", "empty", "rewind", "fast", "seek", "louder", "quieter", "silence",
+    "draft", "compose", "note", "jot", "tell", "ask", "summarize", "summarise", "explain", "draw", "design", "align",
+    "resize", "crop", "rotate", "flip", "duplicate", "group", "ungroup", "export", "import", "attach", "mark", "archive",
+    "star", "label", "invite", "post", "tweet", "publish", "comment", "respond", "fix", "change", "convert", "plan",
+    "help", "browse", "visit", "load", "watch", "stream", "chat", "ping", "dm", "whatsapp", "drag", "drop", "double",
+    "right", "hover", "minimise", "type", "spell", "dictate", "list", "count", "measure", "compare", "generate",
+];
+
+/// Hindi / Hinglish command endings as Whisper writes them, and the English verb they mean
+/// ("Gmail kholo" -> "open gmail", "volume badhao" -> "volume up").
+const HINGLISH: &[(&str, &str)] = &[
+    ("kholo", "open"), ("kholiye", "open"), ("colo", "open"), ("kolo", "open"), ("khulo", "open"), ("kholdo", "open"), ("khol do", "open"), ("open karo", "open"), ("open kar do", "open"),
+    ("band karo", "close"), ("band kar do", "close"), ("bandh karo", "close"), ("close karo", "close"),
+    ("chalao", "play"), ("chala do", "play"), ("bajao", "play"), ("baja do", "play"), ("play karo", "play"), ("laga do", "play"),
+    ("search karo", "search"), ("search kar do", "search"), ("dhundo", "search"), ("dhoondo", "search"), ("khojo", "search"),
+    ("bhejo", "send"), ("bhej do", "send"), ("send karo", "send"), ("likho", "write"), ("likh do", "write"), ("type karo", "type"),
+    ("dikhao", "show"), ("dikha do", "show"), ("hatao", "remove"), ("delete karo", "delete"), ("save karo", "save"),
+    ("draft karo", "draft"), ("call karo", "call"), ("message karo", "message"),
+];
+
+/// "Gmail kholo" -> "open gmail"; "volume badhao" -> "volume up". None if it is not Hinglish.
+fn from_hinglish(words: &[&str]) -> Option<String> {
+    let s = words.join(" ");
+    match s.as_str() {
+        x if x.starts_with("volume") && (x.ends_with("badhao") || x.ends_with("badha do") || x.ends_with("tez karo")) => return Some("volume up".into()),
+        x if x.starts_with("volume") && (x.ends_with("ghatao") || x.ends_with("kam karo") || x.ends_with("kam kar do")) => return Some("volume down".into()),
+        _ => {}
+    }
+    for (end, verb) in HINGLISH {
+        if let Some(obj) = s.strip_suffix(end) {
+            let obj = obj.trim().trim_end_matches(" ko").trim_end_matches(" pe").trim_end_matches(" par").trim();
+            if !obj.is_empty() && obj.split(' ').count() <= 8 {
+                return Some(format!("{verb} {obj}"));
+            }
+        }
+    }
+    None
+}
+
+fn strip_lead<'a>(mut w: &'a [&'a str]) -> &'a [&'a str] {
+    loop {
+        if let Some(f) = w.first() {
+            if LEAD.contains(f) {
+                w = &w[1..];
+                continue;
+            }
+        }
+        if let Some(p) = ASK.iter().find(|p| w.len() > p.len() && w[..p.len()] == p[..]) {
+            w = &w[p.len()..];
+            continue;
+        }
+        return w;
+    }
+}
+
+/// Does this sentence sound like a command for the computer (always-on mode)?
+/// Short, starts with an action word after fillers ("could you please open Spotify").
+pub fn looks_like_command(text: &str) -> Option<String> {
+    let n = norm(text);
+    let words: Vec<&str> = n.split(' ').filter(|w| !w.is_empty()).collect();
+    let w = strip_lead(&words);
+    if w.is_empty() || w.len() > 24 {
+        return None;
+    }
+    if let Some(h) = from_hinglish(w) {
+        return Some(h);
+    }
+    let first = w[0];
+    if !VERBS.contains(&first) {
+        return None;
+    }
+    // "in" / "on" only as "in Calculator, ..." style targets with a verb soon after.
+    if (first == "in" || first == "on") && !w.iter().skip(1).take(4).any(|x| VERBS.contains(x) && *x != "in" && *x != "on") {
+        return None;
+    }
+    Some(w.join(" "))
+}
+
+/// The wake word must open the sentence, optionally after a greeting ("hey bungee, ...").
+pub fn parse_wake(text: &str) -> Heard {
+    let n = norm(text);
+    let words: Vec<&str> = n.split(' ').filter(|w| !w.is_empty()).collect();
+    let skip = match words.first() {
+        Some(&("hey" | "ok" | "okay" | "hi" | "yo" | "hello")) => 1,
+        _ => 0,
+    };
+    for (i, w) in words.iter().enumerate().skip(skip).take(1) {
+        let w = w.trim_end_matches("'s").trim_end_matches('.');
+        let is_wake = WAKE.contains(&w) || (i + 1 < words.len() && w == "bungee" && words[i + 1] == "jump");
+        if is_wake {
+            let mut rest = i + 1;
+            if words.get(rest) == Some(&"jump") {
+                rest += 1;
+            }
+            // "Bungee. Bungee." -> wake only.
+            while words.get(rest).is_some_and(|w| WAKE.contains(&w.trim_end_matches("'s"))) {
+                rest += 1;
+            }
+            let tail = &words[rest..];
+            let cmd = strip_lead(tail).join(" ");
+            return if cmd.is_empty() { Heard::WakeOnly } else { Heard::Command(cmd) };
+        }
+    }
+    Heard::Other(n)
+}
+
+/// Wake word first; in always-on mode, anything that sounds like a command.
+pub fn classify(text: &str, mode: WakeMode) -> Heard {
+    match parse_wake(text) {
+        Heard::Other(n) if mode == WakeMode::Always => match looks_like_command(text) {
+            Some(c) => Heard::Command(c),
+            None => Heard::Other(n),
+        },
+        h => h,
+    }
+}
+
+/// Whisper's usual output on noise or silence.
+pub fn is_noise(text: &str) -> bool {
+    let n = norm(text);
+    n.is_empty()
+        || text.contains('[') && text.contains(']') && n.split(' ').count() <= 3
+        || text.trim_start().starts_with('(') && text.trim_end().ends_with(')')
+        || text.trim_start().starts_with('*') && text.trim_end().ends_with('*')
+        || ["thank you", "thanks for watching", "thank you for watching", "you", "bye", "so", "okay", "uh", "um", "hmm", "oh",
+            "please subscribe", "subtitles by the amara org community", "thank you very much"]
+            .contains(&n.as_str())
+}
+
+/// "Stop. Stop. Stop. Stop." -> "Stop. Stop." (decoding loops repeat a phrase many times).
+pub fn collapse_repeats(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for n in 1..=4usize {
+        if words.len() < n * 3 {
+            break;
+        }
+        // Find a phrase of n words repeated 3+ times back to back; keep two copies.
+        let mut i = 0;
+        while i + n * 3 <= words.len() {
+            let ph = &words[i..i + n];
+            let mut k = 1;
+            while i + (k + 1) * n <= words.len() && words[i + k * n..i + (k + 1) * n] == *ph {
+                k += 1;
+            }
+            if k >= 3 {
+                let mut out: Vec<&str> = words[..i + 2 * n].to_vec();
+                out.extend_from_slice(&words[i + k * n..]);
+                return collapse_repeats(&out.join(" "));
+            }
+            i += 1;
+        }
+    }
+    words.join(" ")
+}
+
+/// Byte offset just past a leading "(hey) Bungee," in `text`, or 0.
+fn wake_span(text: &str) -> usize {
+    let mut end = 0;
+    let mut words = 0;
+    for (i, c) in text.char_indices() {
+        if c.is_alphanumeric() {
+            continue;
+        }
+        let w = text[end..i].trim().trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        if !w.is_empty() {
+            words += 1;
+            if WAKE.contains(&w.as_str()) {
+                return i;
+            }
+            if words > 1 || !["hey", "ok", "okay", "hi", "hello", "yo"].contains(&w.as_str()) {
+                return 0;
+            }
+        }
+        end = i;
+    }
+    0
+}
+
+/// Text for comparing two readings: normalized, wake-word spellings unified.
+fn canonical(text: &str) -> String {
+    norm(text).split(' ').map(|w| if WAKE.contains(&w.trim_end_matches("'s")) { "bungee" } else { w }).collect::<Vec<_>>().join(" ")
+}
+
+/// One decode.
+#[derive(Debug, Clone)]
+pub struct Recog {
+    pub text: String,
+    /// Mean probability of the text tokens (0..1): how sure Whisper is about the words.
+    pub conf: f32,
+    /// Lowest token probability: one badly-heard word shows up here.
+    pub min_p: f32,
+    pub no_speech: f32,
+}
+
+pub struct Transcriber {
+    ctx: WhisperContext,
+    state: WhisperState,
+    threads: i32,
+    /// Spelling hints (app names etc.) given to Whisper as its "previous text".
+    pub prompt: String,
+    pub gpu: bool,
+    multilingual: bool,
+}
+
+/// Fails when the system cannot commit enough memory to load `model` (model size + ~1.2 GB of buffers).
+fn check_memory(model: &Path) -> Result<()> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if GlobalMemoryStatusEx(&mut m).is_ok() {
+            let size = std::fs::metadata(model).map(|f| f.len()).unwrap_or(0);
+            let need = size + 1_200 * 1024 * 1024;
+            if m.ullAvailPageFile < need {
+                let gb = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+                return Err(anyhow!(
+                    "not enough free memory for speech recognition ({:.1} GB free, needs about {:.1} GB): close other apps or other bungeejump copies, then restart",
+                    gb(m.ullAvailPageFile),
+                    gb(need)
+                ));
+            }
+        }
+    }
+    let _ = model;
+    Ok(())
+}
+
+pub const DEFAULT_PROMPT: &str = "Open Gmail in Chrome. Draft an email to Amma. Open Figma and draw a rectangle. Play Arijit Singh songs on YouTube. Book an Ola cab. Send hi on WhatsApp. Set volume to 30. Open Swiggy, Zomato, Notion, Spotify. Search Flipkart offers.";
+
+impl Transcriber {
+    pub fn load(model: &Path, gpu: bool) -> Result<Transcriber> {
+        // whisper.cpp aborts the whole process when an allocation fails: check first and fail politely.
+        check_memory(model)?;
+        whisper_rs::install_logging_hooks();
+        let mut p = WhisperContextParameters::default();
+        p.use_gpu(gpu);
+        p.flash_attn(gpu);
+        let ctx = WhisperContext::new_with_params(model, p).map_err(|e| anyhow!("load Whisper model {}: {e}", model.display()))?;
+        let state = ctx.create_state().map_err(|e| anyhow!("Whisper state: {e}"))?;
+        let threads = if gpu { 4 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8) as i32 };
+        let name = model.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        Ok(Transcriber { ctx, state, threads, prompt: DEFAULT_PROMPT.into(), gpu, multilingual: !name.contains(".en") })
+    }
+
+    /// Transcribe 16 kHz mono f32 audio. `beam`: slower, more careful decode (used to double-check).
+    pub fn transcribe(&mut self, audio: &[f32], beam: bool) -> Result<Recog> {
+        let mut params = if beam {
+            FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 })
+        } else {
+            FullParams::new(SamplingStrategy::Greedy { best_of: 1 })
+        };
+        params.set_n_threads(self.threads);
+        params.set_language(Some("en"));
+        params.set_translate(false);
+        params.set_no_context(true);
+        params.set_single_segment(true);
+        params.set_no_timestamps(true);
+        params.set_suppress_blank(true);
+        params.set_suppress_nst(true);
+        params.set_temperature_inc(0.0); // no slow fallback re-decodes
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_special(false);
+        params.set_print_timestamps(false);
+        if !self.prompt.is_empty() {
+            params.set_initial_prompt(&self.prompt);
+        }
+        // Whisper needs at least 1 s; pad short commands with silence.
+        let mut buf;
+        let data = if audio.len() < RATE + RATE / 10 {
+            buf = audio.to_vec();
+            buf.resize(RATE + RATE / 10, 0.0);
+            &buf[..]
+        } else {
+            audio
+        };
+        // The encoder normally covers a fixed 30 s window (1500 positions, 50 per second). For a
+        // short command, encode only the audio we have (plus margin): several times less work.
+        // On the GPU the full window costs ~50 ms more and is more robust (the large model tends to
+        // loop on very short clips with a cut window), so it is only used on the CPU.
+        let reduce = std::env::var("BJ_VOICE_CTX_MIN").is_ok() || (!self.gpu && std::env::var("BJ_VOICE_FULL_CTX").is_err());
+        if reduce {
+            let secs = data.len() as f32 / RATE as f32;
+            let margin: f32 = std::env::var("BJ_VOICE_CTX_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            let floor = if self.multilingual { 512 } else { 384 };
+            let min_ctx: i32 = std::env::var("BJ_VOICE_CTX_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(floor);
+            let ctx = ((((secs + margin) * 50.0) as i32 + 63) / 64) * 64;
+            params.set_audio_ctx(ctx.clamp(min_ctx, 1500));
+        }
+        // A spoken command is a few words: cap the output so a decoding loop cannot run on.
+        let secs = audio.len() as f32 / RATE as f32;
+        params.set_max_tokens((secs * 8.0) as i32 + 12);
+        self.state.full(params, data).map_err(|e| anyhow!("Whisper: {e}"))?;
+        let eot = self.ctx.token_eot();
+        let mut text = String::new();
+        let mut nsp = 0.0f32;
+        // (start offset in the text, probability) per word piece.
+        let mut toks: Vec<(usize, f32)> = Vec::new();
+        for seg in self.state.as_iter() {
+            nsp = nsp.max(seg.no_speech_probability());
+            for i in 0..seg.n_tokens() {
+                if let Some(tok) = seg.get_token(i) {
+                    if tok.token_id() >= eot {
+                        continue; // special tokens
+                    }
+                    let piece = tok.to_str_lossy().map(|c| c.into_owned()).unwrap_or_default();
+                    toks.push((text.len(), tok.token_probability()));
+                    text.push_str(&piece);
+                }
+            }
+        }
+        // The made-up wake word "Bungee" is always an unlikely token; leave it out of the score.
+        let skip_to = wake_span(&text);
+        let ps: Vec<f32> = toks.iter().filter(|(o, _)| *o >= skip_to).map(|t| t.1).collect();
+        let n = ps.len();
+        let conf = if n == 0 { 0.0 } else { ps.iter().sum::<f32>() / n as f32 };
+        let min_p = ps.iter().copied().fold(1.0f32, f32::min);
+        Ok(Recog { text: collapse_repeats(text.trim()), conf, min_p: if n == 0 { 0.0 } else { min_p }, no_speech: nsp })
+    }
+}
+
+/// Silero neural voice activity detection (whisper.cpp's port). Unlike a loudness gate it ignores
+/// fans, typing, music and traffic, so only speech reaches Whisper.
+pub struct Vad {
+    ctx: WhisperVadContext,
+    /// Recent audio: Silero restarts its memory on every call, so each frame is scored with ~0.3 s
+    /// of context before it.
+    window: std::collections::VecDeque<f32>,
+}
+
+impl Vad {
+    pub fn load(model: &Path) -> Result<Vad> {
+        let mut p = WhisperVadContextParams::new();
+        p.set_n_threads(1);
+        p.set_use_gpu(false);
+        let path = model.to_str().ok_or_else(|| anyhow!("VAD model path is not UTF-8"))?;
+        let ctx = WhisperVadContext::new(path, p).map_err(|e| anyhow!("load VAD model {}: {e}", model.display()))?;
+        Ok(Vad { ctx, window: Default::default() })
+    }
+
+    /// Speech probability of this 32 ms frame (512 samples at 16 kHz).
+    pub fn frame(&mut self, frame: &[f32]) -> f32 {
+        self.window.extend(frame.iter());
+        while self.window.len() > FRAME * 10 {
+            self.window.pop_front();
+        }
+        let buf: Vec<f32> = self.window.iter().copied().collect();
+        if self.ctx.detect_speech(&buf).is_err() {
+            return 0.0;
+        }
+        self.ctx.probabilities().last().copied().unwrap_or(0.0)
+    }
+}
+
+/// An utterance cut from the microphone stream.
+pub struct Utterance {
+    pub audio: Vec<f32>,
+    /// When the speaker stopped talking (end of speech, before the silence wait).
+    pub ended: Instant,
+    /// When the segmenter decided the utterance was over.
+    pub cut: Instant,
+    /// How much of it the detector judged to be speech.
+    pub speech_ms: u32,
+}
+
+#[derive(Clone)]
+pub struct VadConfig {
+    /// Silence that ends an utterance.
+    pub silence_ms: u32,
+    /// Energy detector only: speech is this many dB above the noise floor.
+    pub margin_db: f32,
+    pub max_ms: u32,
+    pub min_ms: u32,
+    /// Silero: speech starts above this probability and continues above `threshold - 0.15`.
+    pub threshold: f32,
+}
+
+impl Default for VadConfig {
+    fn default() -> Self {
+        let silence_ms = std::env::var("BJ_VOICE_SILENCE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+        VadConfig { silence_ms, margin_db: 10.0, max_ms: 12_000, min_ms: 250, threshold: 0.5 }
+    }
+}
+
+/// Cuts the microphone stream into utterances. Uses Silero when given, else an adaptive energy gate.
+pub struct Segmenter {
+    cfg: VadConfig,
+    vad: Option<Vad>,
+    floor_db: f32,
+    pending: Vec<f32>,
+    preroll: std::collections::VecDeque<f32>,
+    current: Option<Vec<f32>>,
+    speech_run: u32,
+    silence_run: u32,
+    speech_frames: u32,
+    last_speech: Instant,
+    /// Most recent frame level, for the meter.
+    pub level_db: f32,
+    /// Most recent speech probability (Silero) or 0/1 (energy).
+    pub prob: f32,
+}
+
+impl Segmenter {
+    pub fn new(cfg: VadConfig, vad: Option<Vad>) -> Segmenter {
+        Segmenter {
+            cfg,
+            vad,
+            floor_db: -60.0,
+            pending: Vec::new(),
+            preroll: Default::default(),
+            current: None,
+            speech_run: 0,
+            silence_run: 0,
+            speech_frames: 0,
+            last_speech: Instant::now(),
+            level_db: -90.0,
+            prob: 0.0,
+        }
+    }
+
+    pub fn in_speech(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// The utterance heard so far (while in speech), for live captions.
+    pub fn partial(&self) -> Option<&[f32]> {
+        self.current.as_deref()
+    }
+
+    pub fn neural(&self) -> bool {
+        self.vad.is_some()
+    }
+
+    /// Feed 16 kHz samples; returns finished utterances.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<Utterance> {
+        let mut out = Vec::new();
+        self.pending.extend_from_slice(samples);
+        let mut off = 0;
+        while self.pending.len() - off >= FRAME {
+            let frame: Vec<f32> = self.pending[off..off + FRAME].to_vec();
+            off += FRAME;
+            let rms = (frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+            let db = 20.0 * rms.max(1e-9).log10();
+            self.level_db = db;
+            let active = self.current.is_some();
+            let speech = match &mut self.vad {
+                Some(v) => {
+                    let p = v.frame(&frame);
+                    self.prob = p;
+                    let thr = if active { self.cfg.threshold - 0.15 } else { self.cfg.threshold };
+                    p >= thr && db > -70.0
+                }
+                None => {
+                    let s = db > self.floor_db + self.cfg.margin_db && db > -55.0;
+                    // The floor follows quiet frames quickly and loud ones very slowly.
+                    if !s {
+                        let k = if db < self.floor_db { 0.2 } else { 0.02 };
+                        self.floor_db += (db - self.floor_db) * k;
+                    } else {
+                        self.floor_db += (db - self.floor_db) * 0.0005;
+                    }
+                    self.floor_db = self.floor_db.clamp(-80.0, -25.0);
+                    self.prob = if s { 1.0 } else { 0.0 };
+                    s
+                }
+            };
+            match &mut self.current {
+                None => {
+                    self.preroll.extend(frame.iter());
+                    while self.preroll.len() > RATE * 3 / 10 {
+                        self.preroll.pop_front();
+                    }
+                    self.speech_run = if speech { self.speech_run + 1 } else { 0 };
+                    if self.speech_run >= 2 {
+                        self.current = Some(self.preroll.drain(..).collect());
+                        self.silence_run = 0;
+                        self.speech_frames = self.speech_run;
+                        self.last_speech = Instant::now();
+                    }
+                }
+                Some(buf) => {
+                    buf.extend_from_slice(&frame);
+                    if speech {
+                        self.silence_run = 0;
+                        self.speech_frames += 1;
+                        self.last_speech = Instant::now();
+                    } else {
+                        self.silence_run += 1;
+                    }
+                    let len_ms = (buf.len() * 1000 / RATE) as u32;
+                    if self.silence_run * FRAME_MS >= self.cfg.silence_ms || len_ms >= self.cfg.max_ms {
+                        let mut audio = self.current.take().unwrap();
+                        // Drop most of the trailing silence (keep 150 ms).
+                        let keep = (self.silence_run as usize * FRAME).saturating_sub(RATE * 15 / 100);
+                        audio.truncate(audio.len() - keep.min(audio.len()));
+                        self.speech_run = 0;
+                        let speech_ms = self.speech_frames * FRAME_MS;
+                        if (audio.len() * 1000 / RATE) as u32 >= self.cfg.min_ms && speech_ms >= 160 {
+                            out.push(Utterance { audio, ended: self.last_speech, cut: Instant::now(), speech_ms });
+                        }
+                    }
+                }
+            }
+        }
+        self.pending.drain(..off);
+        out
+    }
+}
+
+/// List input devices (for `bj listen --mics`).
+pub fn input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    host.input_devices().map(|d| d.map(|x| x.to_string()).collect()).unwrap_or_default()
+}
+
+/// A live microphone feeding 16 kHz mono samples to `tx`. Keep the returned stream alive.
+/// `mute` drops input while set (while bungeejump itself is speaking).
+pub fn open_mic(name: Option<&str>, tx: Sender<Vec<f32>>, mute: Arc<AtomicBool>) -> Result<(cpal::Stream, String)> {
+    let host = cpal::default_host();
+    let dev = match name {
+        Some(n) => {
+            let nl = n.to_lowercase();
+            host.input_devices()?.find(|d| d.to_string().to_lowercase().contains(&nl)).ok_or_else(|| anyhow!("no microphone matches {n:?}; try `bj listen --mics`"))?
+        }
+        None => host.default_input_device().ok_or_else(|| anyhow!("no default microphone"))?,
+    };
+    let label = dev.to_string();
+    let sup = dev.default_input_config().context("microphone config")?;
+    let cfg = sup.config();
+    let ch = cfg.channels as usize;
+    let rate = cfg.sample_rate as usize;
+    let mut rs = Resampler::new(rate);
+    // Windows flags audio glitches (data discontinuity) as errors; audio keeps flowing. Report the
+    // first one and then a count at most every 30 s instead of one line per packet.
+    let glitches = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_report = Arc::new(Mutex::new(None::<Instant>));
+    let err = move |e: cpal::Error| {
+        let n = glitches.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut last = last_report.lock().unwrap();
+        if last.map_or(true, |t| t.elapsed() > Duration::from_secs(30)) {
+            *last = Some(Instant::now());
+            eprintln!("[voice] microphone reports glitches ({n} so far, usually harmless): {e}");
+        }
+    };
+    macro_rules! stream {
+        ($t:ty, $conv:expr) => {{
+            let tx = tx.clone();
+            let mute = mute.clone();
+            dev.build_input_stream::<$t, _, _>(
+                cfg.clone(),
+                move |data: &[$t], _| {
+                    if mute.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let mono: Vec<f32> = data.chunks(ch).map(|f| f.iter().map(|&s| $conv(s)).sum::<f32>() / ch as f32).collect();
+                    let out = rs.push(&mono);
+                    if !out.is_empty() {
+                        let _ = tx.send(out);
+                    }
+                },
+                err.clone(),
+                None,
+            )?
+        }};
+    }
+    let stream = match sup.sample_format() {
+        cpal::SampleFormat::F32 => stream!(f32, |s: f32| s),
+        cpal::SampleFormat::I16 => stream!(i16, |s: i16| s as f32 / 32768.0),
+        cpal::SampleFormat::I32 => stream!(i32, |s: i32| s as f32 / 2147483648.0),
+        cpal::SampleFormat::U16 => stream!(u16, |s: u16| (s as f32 - 32768.0) / 32768.0),
+        f => bail!("unsupported microphone sample format {f:?}"),
+    };
+    stream.play().context("start microphone")?;
+    Ok((stream, label))
+}
+
+/// Linear resampler to 16 kHz with a simple box pre-filter.
+struct Resampler {
+    step: f64,
+    /// Position of the next output sample, in input samples, relative to `hist[0]`.
+    pos: f64,
+    /// Input samples not yet fully used (the filter needs `half` samples on each side).
+    hist: Vec<f32>,
+    half: usize,
+    cutoff: f64,
+}
+
+/// Sample-rate conversion to 16 kHz with a Blackman-windowed sinc low-pass at 7.4 kHz: speech keeps its
+/// consonants and nothing above 8 kHz folds back as hiss (a box average lets much of it through).
+impl Resampler {
+    fn new(rate: usize) -> Resampler {
+        let step = rate as f64 / RATE as f64;
+        let half = (8.0 * step.max(1.0)).ceil() as usize;
+        Resampler { step, pos: half as f64, hist: vec![0.0; half], half, cutoff: 7400.0 / rate as f64 }
+    }
+    fn push(&mut self, input: &[f32]) -> Vec<f32> {
+        if (self.step - 1.0).abs() < 1e-9 {
+            return input.to_vec();
+        }
+        self.hist.extend_from_slice(input);
+        let mut out = Vec::with_capacity((input.len() as f64 / self.step) as usize + 2);
+        let h = self.half as f64;
+        let fc = self.cutoff;
+        while self.pos + h < self.hist.len() as f64 {
+            let c = self.pos.floor() as isize;
+            let frac = self.pos - c as f64;
+            let mut acc = 0.0f64;
+            let mut wsum = 0.0f64;
+            for k in -(self.half as isize) + 1..=self.half as isize {
+                let x = k as f64 - frac;
+                let sinc = if x.abs() < 1e-9 { 2.0 * fc } else { (2.0 * std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * x) };
+                let t = (x + h) / (2.0 * h);
+                let win = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * t).cos() + 0.08 * (4.0 * std::f64::consts::PI * t).cos();
+                let wgt = sinc * win;
+                let idx = c + k;
+                if idx >= 0 && (idx as usize) < self.hist.len() {
+                    acc += self.hist[idx as usize] as f64 * wgt;
+                    wsum += wgt;
+                }
+            }
+            out.push(if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 });
+            self.pos += self.step;
+        }
+        // Keep what the next call still needs.
+        let keep_from = (self.pos.floor() as usize).saturating_sub(self.half);
+        self.hist.drain(..keep_from);
+        self.pos -= keep_from as f64;
+        out
+    }
+}
+
+/// Remove DC and rumble (one-pole high-pass at ~70 Hz) and bring quiet speech up to a steady level
+/// (RMS about -22 dBFS, at most 12x gain, peaks kept below full scale).
+pub fn condition(audio: &[f32]) -> Vec<f32> {
+    let a = (-2.0 * std::f32::consts::PI * 70.0 / RATE as f32).exp();
+    let (mut px, mut py) = (0.0f32, 0.0f32);
+    let mut out: Vec<f32> = audio
+        .iter()
+        .map(|&x| {
+            let y = a * (py + x - px);
+            px = x;
+            py = y;
+            y
+        })
+        .collect();
+    let rms = (out.iter().map(|x| x * x).sum::<f32>() / out.len().max(1) as f32).sqrt();
+    let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    if rms > 1e-5 && peak > 1e-5 {
+        let gain = (0.08 / rms).min(12.0).min(0.95 / peak).max(1.0);
+        out.iter_mut().for_each(|x| *x *= gain);
+    }
+    out
+}
+
+/// True when built with GPU (CUDA) speech recognition.
+pub const GPU_BUILD: bool = cfg!(feature = "cuda");
+
+fn model_dirs(repo: &Path) -> Vec<PathBuf> {
+    let mut v = vec![repo.join("models")];
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("models"))) {
+        v.push(d);
+    }
+    v
+}
+
+/// The Whisper model: `--model`, `BJ_WHISPER_MODEL`, else the best one in `models/`:
+/// large-v3-turbo when the GPU build is in use, else small.en / base.en.
+pub fn find_model(explicit: Option<&str>, repo: &Path) -> Result<PathBuf> {
+    let names: &[&str] = if GPU_BUILD {
+        &["ggml-large-v3-turbo-q5_0.bin", "ggml-large-v3-turbo.bin", "ggml-small.en.bin", "ggml-base.en.bin"]
+    } else {
+        &["ggml-small.en.bin", "ggml-base.en.bin", "ggml-large-v3-turbo-q5_0.bin"]
+    };
+    let mut cands: Vec<PathBuf> = explicit.map(PathBuf::from).into_iter().chain(std::env::var("BJ_WHISPER_MODEL").ok().map(PathBuf::from)).collect();
+    for d in model_dirs(repo) {
+        cands.extend(names.iter().map(|n| d.join(n)));
+    }
+    cands.iter().find(|p| p.is_file()).cloned()
+        .ok_or_else(|| anyhow!("no Whisper model found (looked in {}); download ggml-base.en.bin into models/", repo.join("models").display()))
+}
+
+/// Silero VAD model (`models/ggml-silero-*.bin`), if present.
+pub fn find_vad(repo: &Path) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("BJ_VAD_MODEL") {
+        return Some(PathBuf::from(p)).filter(|p| p.is_file());
+    }
+    for d in model_dirs(repo) {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ggml-silero") && n.ends_with(".bin"))).collect();
+            v.sort();
+            if let Some(p) = v.pop() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// How sure we are that the words are what was said.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Check {
+    /// Whisper was confident.
+    Sure,
+    /// Low confidence, but a second, more careful decode agreed.
+    Confirmed,
+    /// The two decodes disagree, or both are unsure: ask the user before acting. `alt` is the
+    /// other reading, if any.
+    Unsure { alt: Option<String> },
+}
+
+#[derive(Debug, Clone)]
+pub struct Transcript {
+    pub text: String,
+    pub heard: Heard,
+    pub conf: f32,
+    pub check: Check,
+    /// Speaker stopped -> transcript ready.
+    pub latency: Duration,
+    pub whisper: Duration,
+    pub audio_ms: u32,
+}
+
+pub struct ListenOptions {
+    pub model: PathBuf,
+    pub vad_model: Option<PathBuf>,
+    pub mic: Option<String>,
+    pub gpu: bool,
+    pub vad: VadConfig,
+    pub mode: WakeMode,
+    /// Extra words to help spelling (app names...), appended to the default hint.
+    pub vocabulary: String,
+    /// Below this mean token probability a sentence is double-checked.
+    pub verify_below: f32,
+    /// Interim decodes while you speak (live captions); GPU only by default.
+    pub live_captions: bool,
+}
+
+impl ListenOptions {
+    pub fn new(model: PathBuf) -> ListenOptions {
+        ListenOptions { model, vad_model: None, mic: None, gpu: GPU_BUILD, vad: VadConfig::default(), mode: WakeMode::WakeWord, vocabulary: String::new(), verify_below: 0.80, live_captions: GPU_BUILD }
+    }
+}
+
+/// Transcribe, and double-check unsure sentences with a second, careful decode.
+pub fn recognize(tr: &mut Transcriber, audio: &[f32], verify_below: f32) -> Result<Option<(Recog, Check)>> {
+    let conditioned = condition(audio);
+    let audio = &conditioned[..];
+    // On the GPU, beam search costs ~0.1 s and reads names and accents better: use it first, and
+    // greedy decoding as the cross-check.
+    let first_beam = tr.gpu;
+    let r = tr.transcribe(audio, first_beam)?;
+    if is_noise(&r.text) || r.no_speech > 0.85 && r.conf < 0.6 {
+        return Ok(None);
+    }
+    let words = norm(&r.text).split(' ').count();
+    if (r.conf >= verify_below && r.min_p >= 0.25) || words > 24 {
+        return Ok(Some((r, Check::Sure)));
+    }
+    let b = tr.transcribe(audio, !first_beam)?;
+    if canonical(&b.text) == canonical(&r.text) {
+        let conf = r.conf.max(b.conf);
+        return Ok(Some((Recog { conf, ..r }, Check::Confirmed)));
+    }
+    // Disagreement: keep the reading the model is surer of; the user confirms it.
+    let (best, other) = if b.conf > r.conf { (b, r) } else { (r, b) };
+    if is_noise(&best.text) {
+        return Ok(None);
+    }
+    let alt = (!is_noise(&other.text)).then_some(other.text);
+    if best.conf >= 0.9 && best.min_p >= 0.4 {
+        return Ok(Some((best, Check::Sure)));
+    }
+    Ok(Some((best, Check::Unsure { alt })))
+}
+
+/// Runs microphone + segmenter + Whisper on background threads and delivers transcripts.
+pub struct Listener {
+    pub rx: Receiver<Transcript>,
+    pub mute: Arc<AtomicBool>,
+    pub mic: String,
+    /// Live microphone level in dBFS (f32 bits), for a meter.
+    pub level: Arc<AtomicU32>,
+    /// True while the speech detector is inside an utterance.
+    pub speech: Arc<AtomicBool>,
+    /// True after 5 s of pure digital silence: the mic is muted or held by another app.
+    pub dead: Arc<AtomicBool>,
+    /// True when Silero (neural) speech detection is in use.
+    pub neural: bool,
+    pub model: String,
+    pub gpu: bool,
+    /// True while Whisper is working on an utterance.
+    pub thinking: Arc<AtomicBool>,
+    /// Live caption of the sentence being spoken (a quick interim decode); empty between sentences.
+    pub partial: Arc<std::sync::Mutex<String>>,
+    _stream: cpal::Stream,
+}
+
+enum Job {
+    Final(Utterance),
+    /// Interim audio of the sentence in progress, with its sentence number.
+    Partial(Vec<f32>, u64),
+}
+
+impl Listener {
+    pub fn level_db(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// `mute` drops microphone input while set (share it with the speaker so we do not hear ourselves).
+    pub fn start(opts: ListenOptions, mute: Arc<AtomicBool>) -> Result<Listener> {
+        let mut tr = Transcriber::load(&opts.model, opts.gpu)?;
+        if !opts.vocabulary.trim().is_empty() {
+            tr.prompt = format!("{} {}", DEFAULT_PROMPT, opts.vocabulary.trim());
+        }
+        // Warm up: the first decode allocates buffers (and loads GPU kernels).
+        let _ = tr.transcribe(&vec![0.0; RATE], false);
+        let vad = match &opts.vad_model {
+            Some(p) => match Vad::load(p) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("[voice] {e:#}; using the loudness detector");
+                    None
+                }
+            },
+            None => None,
+        };
+        let neural = vad.is_some();
+        let (atx, arx) = std::sync::mpsc::channel::<Vec<f32>>();
+        let (stream, label) = open_mic(opts.mic.as_deref(), atx, mute.clone())?;
+        let (ttx, trx) = std::sync::mpsc::channel::<Transcript>();
+        let (utx, urx) = std::sync::mpsc::channel::<Job>();
+        let partial = Arc::new(std::sync::Mutex::new(String::new()));
+        let live = opts.live_captions;
+        let meter = std::env::var("BJ_VOICE_METER").is_ok();
+        let level = Arc::new(AtomicU32::new((-90.0f32).to_bits()));
+        let speech = Arc::new(AtomicBool::new(false));
+        let dead = Arc::new(AtomicBool::new(false));
+        let thinking = Arc::new(AtomicBool::new(false));
+        let (lv, sp, dd) = (level.clone(), speech.clone(), dead.clone());
+        let vcfg = opts.vad.clone();
+        std::thread::spawn(move || {
+            let mut seg = Segmenter::new(vcfg, vad);
+            let mut n = 0u64;
+            let mut zero_since: Option<Instant> = None;
+            let (mut sentence, mut sent_len, mut was_speech) = (0u64, 0usize, false);
+            for chunk in arx {
+                for u in seg.push(&chunk) {
+                    let _ = utx.send(Job::Final(u));
+                }
+                // Live captions: every ~0.6 s of new speech, a quick decode of the sentence so far.
+                let in_speech = seg.in_speech();
+                if in_speech && !was_speech {
+                    sentence += 1;
+                    sent_len = 0;
+                }
+                was_speech = in_speech;
+                if live {
+                    if let Some(a) = seg.partial() {
+                        if a.len() >= RATE * 7 / 10 && a.len() >= sent_len + RATE * 6 / 10 {
+                            sent_len = a.len();
+                            let _ = utx.send(Job::Partial(a.to_vec(), sentence));
+                        }
+                    }
+                }
+                lv.store(seg.level_db.to_bits(), Ordering::Relaxed);
+                sp.store(seg.in_speech(), Ordering::Relaxed);
+                let peak = chunk.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                if peak < 1e-6 {
+                    let since = *zero_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(5) && !dd.swap(true, Ordering::Relaxed) {
+                        eprintln!("[voice] the microphone gives pure silence: it may be muted, or another app (Moises Live, DaVinci Resolve, ...) holds it. Try --mic.");
+                    }
+                } else {
+                    zero_since = None;
+                    dd.store(false, Ordering::Relaxed);
+                }
+                n += 1;
+                if meter && n % 25 == 0 {
+                    eprintln!("[voice] level {:.0} dB, speech p {:.2}{}", seg.level_db, seg.prob, if seg.in_speech() { " SPEECH" } else { "" });
+                }
+            }
+        });
+        let (model_name, gpu) = (opts.model.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string(), tr.gpu);
+        let (mode, verify_below, th, pt) = (opts.mode, opts.verify_below, thinking.clone(), partial.clone());
+        std::thread::spawn(move || {
+            let mut backlog: std::collections::VecDeque<Job> = Default::default();
+            let mut finished = 0u64;
+            loop {
+                let job = match backlog.pop_front() {
+                    Some(j) => j,
+                    None => match urx.recv() {
+                        Ok(j) => j,
+                        Err(_) => break,
+                    },
+                };
+                // Take everything queued: finals first, and only the newest interim.
+                backlog.extend(urx.try_iter());
+                backlog.push_front(job);
+                let job = match backlog.iter().position(|j| matches!(j, Job::Final(_))) {
+                    Some(i) => backlog.remove(i).unwrap(),
+                    None => {
+                        let last = backlog.pop_back().unwrap();
+                        backlog.clear();
+                        last
+                    }
+                };
+                let u = match job {
+                    Job::Partial(audio, id) => {
+                        if id <= finished {
+                            continue;
+                        }
+                        if let Ok(r) = tr.transcribe(&condition(&audio), false) {
+                            if !is_noise(&r.text) {
+                                *pt.lock().unwrap() = collapse_repeats(r.text.trim());
+                            }
+                        }
+                        continue;
+                    }
+                    Job::Final(u) => u,
+                };
+                finished += 1;
+                let t0 = Instant::now();
+                th.store(true, Ordering::Relaxed);
+                let res = recognize(&mut tr, &u.audio, verify_below);
+                th.store(false, Ordering::Relaxed);
+                pt.lock().unwrap().clear();
+                let (r, check) = match res {
+                    Ok(Some(x)) => x,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("[voice] {e:#}");
+                        continue;
+                    }
+                };
+                let heard = classify(&r.text, mode);
+                let _ = ttx.send(Transcript {
+                    text: r.text,
+                    heard,
+                    conf: r.conf,
+                    check,
+                    latency: u.ended.elapsed(),
+                    whisper: t0.elapsed(),
+                    audio_ms: (u.audio.len() * 1000 / RATE) as u32,
+                });
+            }
+        });
+        Ok(Listener { rx: trx, mute, mic: label, level, speech, dead, neural, model: model_name, gpu, thinking, partial, _stream: stream })
+    }
+}
+
+/// Whisper on a WAV file (16-bit PCM or float, any rate/channels), for tests and `bj listen --file`.
+pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
+    let b = std::fs::read(path)?;
+    if b.len() < 44 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
+        bail!("not a WAV file");
+    }
+    let (mut ch, mut rate, mut bits, mut fmt) = (1usize, 16000usize, 16u16, 1u16);
+    let mut i = 12;
+    let mut data: &[u8] = &[];
+    while i + 8 <= b.len() {
+        let id = &b[i..i + 4];
+        let len = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
+        let body = &b[i + 8..(i + 8 + len).min(b.len())];
+        if id == b"fmt " {
+            fmt = u16::from_le_bytes([body[0], body[1]]);
+            ch = u16::from_le_bytes([body[2], body[3]]) as usize;
+            rate = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+            bits = u16::from_le_bytes([body[14], body[15]]);
+        } else if id == b"data" {
+            data = body;
+        }
+        i += 8 + len + (len & 1);
+    }
+    let samples: Vec<f32> = match (fmt, bits) {
+        (1, 16) => data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect(),
+        (3, 32) | (0xFFFE, 32) => data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+        _ => bail!("unsupported WAV format {fmt}/{bits}-bit"),
+    };
+    let mono: Vec<f32> = samples.chunks(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
+    Ok(Resampler::new(rate).push(&mono))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wake_word() {
+        assert_eq!(parse_wake("Bungee, open Spotify."), Heard::Command("open spotify".into()));
+        assert_eq!(parse_wake("Hey Bungie, set volume to 30%."), Heard::Command("set volume to 30%".into()));
+        assert_eq!(parse_wake("Bungee jump, switch to Chrome"), Heard::Command("switch to chrome".into()));
+        assert_eq!(parse_wake("Bungee."), Heard::WakeOnly);
+        assert_eq!(parse_wake("OK bungee please mute"), Heard::Command("mute".into()));
+        assert!(matches!(parse_wake("I went bungee jumping last week"), Heard::Other(_)));
+        assert!(matches!(parse_wake("Open Spotify"), Heard::Other(_)));
+        assert!(is_noise("[BLANK_AUDIO]") && is_noise(" Thank you.") && is_noise("(music)"));
+    }
+
+    #[test]
+    fn hinglish_and_drafts() {
+        assert_eq!(looks_like_command("Draft an email to Ravi about the meeting."), Some("draft an email to ravi about the meeting".into()));
+        assert_eq!(looks_like_command("Compose a mail to my manager"), Some("compose a mail to my manager".into()));
+        assert_eq!(looks_like_command("Gmail kholo."), Some("open gmail".into()));
+        assert_eq!(looks_like_command("Gmail. Colo."), Some("open gmail".into()));
+        assert_eq!(looks_like_command("Chrome band karo"), Some("close chrome".into()));
+        assert_eq!(looks_like_command("Arijit Singh ke gaane bajao"), Some("play arijit singh ke gaane".into()));
+        assert_eq!(looks_like_command("volume badhao"), Some("volume up".into()));
+        assert_eq!(looks_like_command("I was telling him about it yesterday"), None);
+    }
+
+    #[test]
+    fn resampler_and_conditioning() {
+        // 48 kHz: a 1 kHz tone survives, a 12 kHz tone (would alias to 4 kHz) is removed.
+        let tone = |f: f32, n: usize| (0..n).map(|i| (2.0 * std::f32::consts::PI * f * i as f32 / 48000.0).sin() * 0.5).collect::<Vec<f32>>();
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        let mut r = Resampler::new(48000);
+        let mut low = vec![];
+        for c in tone(1000.0, 48000).chunks(480) {
+            low.extend(r.push(c));
+        }
+        assert!((low.len() as i32 - 16000).abs() < 40, "{}", low.len());
+        assert!(rms(&low[200..]) > 0.3, "1 kHz passes");
+        let mut r = Resampler::new(48000);
+        let mut high = vec![];
+        for c in tone(12000.0, 48000).chunks(480) {
+            high.extend(r.push(c));
+        }
+        assert!(rms(&high[200..]) < 0.02, "12 kHz is filtered: {}", rms(&high[200..]));
+        let quiet: Vec<f32> = tone(300.0, 16000).iter().map(|x| x * 0.02).collect();
+        let c = condition(&quiet);
+        assert!(rms(&c) > 4.0 * rms(&quiet));
+    }
+
+    #[test]
+    fn always_on_commands() {
+        let c = |s: &str| classify(s, WakeMode::Always);
+        assert_eq!(c("Open Spotify."), Heard::Command("open spotify".into()));
+        assert_eq!(c("Could you please open amazon.com?"), Heard::Command("open amazon.com".into()));
+        assert_eq!(c("Okay, now play Arijit Singh on YouTube."), Heard::Command("play arijit singh on youtube".into()));
+        assert_eq!(c("I want to set volume to 30%"), Heard::Command("set volume to 30%".into()));
+        assert_eq!(c("In Calculator, compute 125 times 8."), Heard::Command("in calculator compute 125 times 8".into()));
+        assert!(matches!(c("I went to the market yesterday and it was crowded."), Heard::Other(_)));
+        assert!(matches!(c("What time is the meeting?"), Heard::Other(_)));
+        assert!(matches!(c("In my opinion that movie was great."), Heard::Other(_)));
+        assert!(matches!(c("Open Spotify"), Heard::Command(_)));
+        assert!(matches!(classify("Open Spotify", WakeMode::WakeWord), Heard::Other(_)));
+        assert_eq!(norm("Meeting at 10:30, okay."), "meeting at 10:30 okay");
+        assert_eq!(parse_wake("Bungee. Bungee."), Heard::WakeOnly);
+        assert_eq!(wake_span(" Hey Bungie, switch"), " Hey Bungie".len());
+        assert_eq!(wake_span(" Bungee. Set volume"), " Bungee".len());
+        assert_eq!(wake_span(" Open Bungee"), 0);
+        assert_eq!(collapse_repeats("Stop. Stop. Stop. Stop. Stop."), "Stop. Stop.");
+        assert_eq!(collapse_repeats("open the door open the door open the door now"), "open the door open the door now");
+        assert_eq!(canonical("Hey Bungie, switch to Paint."), canonical("Hey Bungee, Switch to Paint"));
+    }
+
+    #[test]
+    fn segmenter_cuts_speech() {
+        let mut s = Segmenter::new(VadConfig { silence_ms: 400, margin_db: 10.0, max_ms: 12000, min_ms: 250, threshold: 0.5 }, None);
+        let quiet: Vec<f32> = (0..RATE).map(|i| ((i * 7919) % 100) as f32 / 100000.0).collect();
+        let tone: Vec<f32> = (0..RATE).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+        assert!(s.push(&quiet).is_empty());
+        assert!(s.push(&tone).is_empty());
+        let out = s.push(&quiet);
+        assert_eq!(out.len(), 1);
+        let ms = out[0].audio.len() * 1000 / RATE;
+        assert!((1000..1800).contains(&ms), "utterance {ms} ms");
+    }
+}

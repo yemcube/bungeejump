@@ -1,0 +1,17 @@
+WIN "Untitled - Notepad"
+e1 [window] "Untitled - Notepad"
+e2 [menuitem] "File"
+e3 [menuitem] "Edit"
+e4 [menuitem] "View"
+e5 [tab] "Tabs" aid=Tabs
+e6 [tabitem] "Untitled" aid=TabItem
+e7 [button] "Add New Tab" aid=AddButton
+e8 [document] "Text editor" value="" aid=RichEditBox
+e9 [button] "Settings" aid=SettingsButton
+e10 [text] "Ln 1, Col 1" aid=PositionText
+e11 [text] "100%" aid=ZoomText
+e12 [text] "Windows (CRLF)" aid=LineEndingText
+e13 [text] "UTF-8" aid=EncodingText
+e14 [button] "Minimise"
+e15 [button] "Maximise"
+e16 [button] "Close"

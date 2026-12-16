@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <radialGradient id="bg" cx=".5" cy=".6" r=".6">
+      <stop offset="0" stop-color="#1A2B2E"/><stop offset="1" stop-color="#121417"/>
+    </radialGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="8"/></filter>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <rect x="9" y="9" width="238" height="238" rx="55" fill="none" stroke="#353D48" stroke-width="3"/>
+  <rect x="96" y="34" width="64" height="14" rx="7" fill="#4A5563"/>
+  <rect x="121" y="44" width="14" height="96" rx="7" fill="#38D6BE"/>
+  <circle cx="128" cy="156" r="26" fill="#38D6BE" filter="url(#glow)" opacity=".7"/>
+  <circle cx="128" cy="156" r="23" fill="#38D6BE"/>
+  <g fill="none" stroke-linecap="round" stroke-width="15">
+    <path d="M81 119 A60 60 0 0 0 81 193" stroke="#38D6BE"/>
+    <path d="M175 119 A60 60 0 0 1 175 193" stroke="#38D6BE"/>
+    <path d="M50 100 A96 96 0 0 0 50 212" stroke="#8B6CFF"/>
+    <path d="M206 100 A96 96 0 0 1 206 212" stroke="#8B6CFF"/>
+  </g>
+</svg>

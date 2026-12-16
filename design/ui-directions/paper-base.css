@@ -1,0 +1,17 @@
+:root{--ease:cubic-bezier(.2,.8,.2,1);--sans:"Instrument Sans",sans-serif;--mono:"Cascadia Mono",Consolas,monospace;--teal:#38D6BE;--tealInk:#0A7A69}
+*{box-sizing:border-box;margin:0}
+body{font-family:var(--sans);padding:36px 40px;width:1440px}
+.board-title{font:600 13px var(--mono);letter-spacing:.02em;margin-bottom:6px;opacity:.75}
+.board-sub{font:400 15px var(--sans);margin-bottom:26px;max-width:880px;opacity:.85}
+.stage{display:flex;gap:40px;align-items:flex-start}
+.win{width:900px;height:640px;border-radius:8px;overflow:hidden;display:flex;flex-direction:column;position:relative}
+.caps{margin-left:auto;display:flex;height:100%;align-self:stretch}.caps span{width:46px;display:grid;place-items:center;opacity:.6}
+.tile{width:20px;height:20px;border-radius:5px;background:var(--teal);display:grid;place-items:center;flex:none}
+.bars{display:flex;flex-direction:column;gap:22px;padding-top:6px}
+.bars h4{font:600 12px var(--mono);margin-bottom:8px;opacity:.7}
+.btn{font:600 13px var(--sans);border-radius:16px;height:32px;padding:0 14px;display:inline-flex;align-items:center;transition:transform .15s var(--ease)}
+.btn:hover{transform:translateY(-1px)}.btn:active{transform:translateY(1px) scale(.985)}
+.m2{font:400 12px var(--mono);opacity:.55}
+.note{font:400 13px var(--sans);max-width:440px;line-height:1.5;margin-top:10px;opacity:.85}
+.caret{display:inline-block;width:3px;background:var(--teal);margin-left:3px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}

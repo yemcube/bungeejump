@@ -1,0 +1,37 @@
+WIN "Character Map"
+e1 [window] "Character Map"
+e2 [pane] "Character Grid" aid=108
+e3 [text] "Characters to copy :" aid=107
+e4 [edit] "Characters to copy :" value="" aid=104
+e5 [button] "Select" aid=103
+e6 [button] "Copy" aid=102 disabled
+e7 [checkbox] "Advanced view" aid=119
+e8 [text] "Character set :" aid=129
+e9 [combobox] "Character set :" value="Unicode" aid=130
+e10 [button] "Open" aid=DropDown
+e11 [text] "Go to Unicode :" aid=700
+e12 [edit] "Go to Unicode :" aid=701
+e13 [text] "Group by :" aid=201
+e14 [combobox] "Group by :" value="All" aid=202
+e15 [button] "Open" aid=DropDown
+e16 [text] "Search for :" aid=131
+e17 [edit] "Search for :" aid=132
+e18 [button] "Search" aid=133 disabled
+e19 [text] "Selected Character :" aid=500
+e20 [text] "U+0021: Exclamation Mark" aid=501
+e21 [text] "Font :" aid=141
+e22 [combobox] "Font :" value="Arial" aid=105
+e23 [button] "Open" aid=DropDown
+e24 [hyperlink] "Help" aid=100
+e25 [scrollbar] "" aid=204
+e26 [button] "Line up" aid=UpButton
+e27 [thumb] "Position" aid=ScrollbarThumb
+e28 [button] "Page down" aid=DownPageButton
+e29 [button] "Line down" aid=DownButton
+e30 [statusbar] "" aid=1002
+e31 [titlebar] "" value="Character Map"
+e32 [menubar] "System" aid=MenuBar
+e33 [menuitem] "System"
+e34 [button] "Minimise"
+e35 [button] "Maximise" disabled
+e36 [button] "Close"

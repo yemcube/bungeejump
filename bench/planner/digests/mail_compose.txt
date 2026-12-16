@@ -1,0 +1,12 @@
+WIN "Re: Q3 numbers - Message"
+e1 [window] "Re: Q3 numbers - Message"
+e2 [button] "Send" aid=SendButton
+e3 [button] "Discard"
+e4 [button] "Attach file"
+e5 [edit] "To" value="dana@contoso.com"
+e6 [edit] "Cc" value=""
+e7 [edit] "Subject" value="Re: Q3 numbers"
+e8 [document] "Message body" value="Hi Dana, attached are the updated Q3 numbers. Thanks"
+e9 [button] "Bold"
+e10 [button] "Italic"
+e11 [button] "Close"

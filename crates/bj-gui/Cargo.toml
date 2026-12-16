@@ -1,0 +1,29 @@
+[package]
+name = "bj-gui"
+description = "bungeejump desktop app: voice + typed commands, live status, confirmations, settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bungeejump"
+path = "src/main.rs"
+
+[features]
+default = ["cuda"]
+# GPU speech recognition; build with --no-default-features on PCs without an NVIDIA GPU.
+cuda = ["bj-voice/cuda"]
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+bj-platform.workspace = true
+bj-brain.workspace = true
+bj-exec.workspace = true
+bj-voice = { path = "../bj-voice" }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "accesskit"] }
+tray-icon = "0.28"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

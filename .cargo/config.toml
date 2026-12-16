@@ -1,0 +1,12 @@
+[env]
+# Build tools for whisper.cpp (bj-voice), installed into the project venv.
+CMAKE = { value = "bench/planner/.venv/Scripts/cmake.exe", relative = true }
+LIBCLANG_PATH = { value = "bench/planner/.venv/Lib/site-packages/clang/native", relative = true }
+# whisper.cpp: cmake-rs drops CMake's default /O2 on MSVC (the build ends up /Od); the toolchain
+# file restores it. Plus AVX2/FMA (any x86-64 CPU from 2015 on).
+CMAKE_TOOLCHAIN_FILE = { value = "build/msvc-release.cmake", relative = true }
+GGML_NATIVE = "OFF"
+GGML_AVX = "ON"
+GGML_AVX2 = "ON"
+GGML_FMA = "ON"
+GGML_F16C = "ON"

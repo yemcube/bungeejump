@@ -1,0 +1,18 @@
+[package]
+name = "bj-voice"
+description = "Hands-free voice input: microphone, speech detection, local Whisper, wake word"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpal = "0.18"
+whisper-rs = "0.16"
+
+[features]
+# NVIDIA GPU speech recognition (needs the CUDA toolkit to build and its DLLs to run).
+cuda = ["whisper-rs/cuda"]
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

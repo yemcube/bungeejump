@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>bungeejump · 8 · Paper Usage and Settings</title>
+<style>:root{--ease:cubic-bezier(.2,.8,.2,1);--sans:"Instrument Sans",sans-serif;--mono:"Cascadia Mono",Consolas,monospace;--teal:#38D6BE;--tealInk:#0A7A69}
+*{box-sizing:border-box;margin:0}
+body{font-family:var(--sans);padding:36px 40px;width:1440px}
+.board-title{font:600 13px var(--mono);letter-spacing:.02em;margin-bottom:6px;opacity:.75}
+.board-sub{font:400 15px var(--sans);margin-bottom:26px;max-width:880px;opacity:.85}
+.stage{display:flex;gap:40px;align-items:flex-start}
+.win{width:900px;height:640px;border-radius:8px;overflow:hidden;display:flex;flex-direction:column;position:relative}
+.caps{margin-left:auto;display:flex;height:100%;align-self:stretch}.caps span{width:46px;display:grid;place-items:center;opacity:.6}
+.tile{width:20px;height:20px;border-radius:5px;background:var(--teal);display:grid;place-items:center;flex:none}
+.bars{display:flex;flex-direction:column;gap:22px;padding-top:6px}
+.bars h4{font:600 12px var(--mono);margin-bottom:8px;opacity:.7}
+.btn{font:600 13px var(--sans);border-radius:16px;height:32px;padding:0 14px;display:inline-flex;align-items:center;transition:transform .15s var(--ease)}
+.btn:hover{transform:translateY(-1px)}.btn:active{transform:translateY(1px) scale(.985)}
+.m2{font:400 12px var(--mono);opacity:.55}
+.note{font:400 13px var(--sans);max-width:440px;line-height:1.5;margin-top:10px;opacity:.85}
+.caret{display:inline-block;width:3px;background:var(--teal);margin-left:3px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+</style><script>// The logo as a live visualiser: drop, then rebounds whose height follows the voice level.
+function wavePath(w, h, amp, phase, mode) {
+  // geometry from the logo (256 grid): drop x=44, baseline 118, radii 40/26/16, dot r15; scaled to w x h box
+  const s = Math.min(w / 200, h / 150), ox = (w - 190 * s) / 2 - 32 * s, oy = (h - 142 * s) / 2 - 28 * s;
+  const X = x => ox + x * s, Y = y => oy + y * s;
+  const k = i => {
+    if (mode === 'idle') return 1;
+    if (mode === 'travel') return 0.55 + 0.45 * Math.sin(phase * 6 - i * 1.3);
+    return Math.max(0.25, Math.min(1.25, amp * (1 - i * 0.12) + 0.2 * Math.sin(phase * 9 + i)));
+  };
+  const r = [40, 26, 16], base = 118;
+  let d = `M${X(44)} ${Y(40)} V${Y(base)}`;
+  let x = 44, dir = [0, 1, 0];
+  r.forEach((ri, i) => { d += ` A${ri * s} ${ri * s * k(i)} 0 0 ${dir[i]} ${X(x + 2 * ri)} ${Y(base)}`; x += 2 * ri; });
+  return { d, dot: [X(208), Y(base)], s };
+}
+function mountWaves() {
+  document.querySelectorAll('svg[data-wave]').forEach(svg => {
+    const w = +svg.getAttribute('width'), h = +svg.getAttribute('height');
+    const mode = svg.dataset.wave, col = svg.dataset.color || 'currentColor', sw = +(svg.dataset.stroke || 24);
+    svg.innerHTML = `<path fill="none" stroke="${col}" stroke-linecap="round" stroke-linejoin="round"/><circle fill="${col}"/>`;
+    const p = svg.querySelector('path'), c = svg.querySelector('circle');
+    const t0 = performance.now();
+    function frame(t) {
+      const ph = (t - t0) / 1000, amp = 0.55 + 0.45 * Math.abs(Math.sin(ph * 2.3) * Math.sin(ph * 5.1 + 1));
+      const g = wavePath(w, h, amp, ph, mode);
+      p.setAttribute('d', g.d); p.setAttribute('stroke-width', sw * g.s);
+      c.setAttribute('cx', g.dot[0]); c.setAttribute('cy', g.dot[1]); c.setAttribute('r', 15 * g.s * (sw / 24));
+      if (mode !== 'idle') requestAnimationFrame(frame);
+    }
+    frame(t0 + 700);
+  });
+}
+addEventListener('DOMContentLoaded', mountWaves);
+</script>
+<style>
+:root{--ground:#F4F6F5;--sheet:#fff;--line:#E2E8E6;--line2:#D3DCD9;--ink:#0E1513;--muted:#56655F;--faint:#8C9994}
+body{background:#cfd6d3;color:var(--ink)}
+.stage{gap:28px}
+.win{width:670px;height:640px;background:var(--ground);border:1px solid #c3ccc8;box-shadow:0 30px 70px rgba(20,40,34,.22)}
+.top{height:48px;display:flex;align-items:center;padding-left:18px}
+.brand{display:flex;align-items:center;gap:9px;font:600 14px var(--sans)}
+.seg{margin-left:22px;display:flex;background:#E8EDEB;border-radius:9px;padding:3px}
+.seg a{font:500 13px var(--sans);color:var(--muted);padding:5px 12px;border-radius:7px}.seg a.on{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(14,21,19,.08)}
+.body{padding:10px 22px 22px;display:flex;flex-direction:column;gap:14px;flex:1;min-height:0}
+.sheet{background:var(--sheet);border:1px solid var(--line);border-radius:14px;padding:20px 22px}
+.hero{display:flex;align-items:flex-end;gap:26px}
+.hero .n{font:600 44px var(--sans);letter-spacing:-.04em;line-height:1}.hero .l{font:500 12.5px var(--sans);color:var(--muted);margin-top:6px}
+.chart{display:flex;align-items:flex-end;gap:6px;height:92px;margin-top:18px;border-bottom:1px solid var(--line)}
+.chart i{flex:1;background:#E2F8F3;border-radius:4px 4px 0 0;position:relative}.chart i b{position:absolute;inset:auto 0 0 0;background:var(--teal);border-radius:4px 4px 0 0}
+.ax{display:flex;justify-content:space-between;font:400 11px var(--mono);color:var(--faint);margin-top:6px}
+.legend{display:flex;gap:16px;font:500 12px var(--sans);color:var(--muted);margin-top:10px}.legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px}
+.tbl .r{display:grid;grid-template-columns:1fr 70px 80px;padding:9px 0;border-top:1px solid var(--line);font:500 13.5px var(--sans)}
+.tbl .r span:not(:first-child){text-align:right;font:400 12.5px var(--mono);color:var(--muted)}
+.tbl .h{font:600 11.5px var(--mono);color:var(--faint);border-top:none;padding-top:0}
+.grp h3{font:600 12px var(--mono);color:var(--faint);letter-spacing:.04em;margin:4px 0 4px}
+.set{display:flex;align-items:center;gap:14px;padding:12px 0;border-top:1px solid var(--line)}
+.set:first-of-type{border-top:none}
+.set b{font:600 14px var(--sans);display:block}.set span{font:400 12.5px var(--sans);color:var(--muted)}
+.set .v{margin-left:auto}
+.sw{width:38px;height:22px;border-radius:11px;background:var(--ink);position:relative;flex:none}.sw:after{content:"";position:absolute;right:3px;top:3px;width:16px;height:16px;border-radius:8px;background:#fff}
+.sw.off{background:var(--line2)}.sw.off:after{right:auto;left:3px}
+.sel{border:1px solid var(--line2);border-radius:8px;padding:6px 10px;font:500 13px var(--sans);display:flex;gap:10px;align-items:center;white-space:nowrap}
+.meter{display:flex;gap:2px;align-items:flex-end;height:16px}.meter i{width:3px;border-radius:1px;background:var(--teal)}
+.key{font:500 12px var(--mono);border:1px solid var(--line2);border-radius:6px;padding:5px 8px;background:#FAFBFB}
+</style></head><body>
+<div class="board-title">8 · PAPER · USAGE AND SETTINGS</div>
+<div class="board-sub">The other two pages in Paper, so the whole app holds together. Usage is one big number, one chart and a plain table. Settings is grouped lists with toggles, not a wall of fields.</div>
+<div class="stage">
+<div class="win">
+  <div class="top"><div class="brand"><div class="tile"><svg data-wave="idle" width="16" height="14" data-color="#0E1513" data-stroke="30"></svg></div>bungeejump</div>
+    <div class="seg"><a>Now</a><a>History</a><a class="on">Usage</a><a>Settings</a></div><div class="caps"><span><svg width="10" height="10"><path d="M0 5.5h10" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor"/></svg></span></div></div>
+  <div class="body">
+    <div class="sheet">
+      <div class="hero"><div><div class="n">$0.41</div><div class="l">this month · Haiku 5.5</div></div><div><div class="n" style="font-size:28px">1,284</div><div class="l">requests</div></div><div><div class="n" style="font-size:28px">61%</div><div class="l">no AI needed</div></div></div>
+      <div class="chart">
+        <i style="height:30%"><b style="height:40%"></b></i><i style="height:52%"><b style="height:35%"></b></i><i style="height:44%"><b style="height:50%"></b></i><i style="height:70%"><b style="height:30%"></b></i><i style="height:38%"><b style="height:45%"></b></i><i style="height:22%"><b style="height:60%"></b></i><i style="height:18%"><b style="height:50%"></b></i><i style="height:60%"><b style="height:38%"></b></i><i style="height:84%"><b style="height:33%"></b></i><i style="height:66%"><b style="height:41%"></b></i><i style="height:48%"><b style="height:46%"></b></i><i style="height:92%"><b style="height:36%"></b></i><i style="height:74%"><b style="height:40%"></b></i><i style="height:100%"><b style="height:38%"></b></i>
+      </div>
+      <div class="ax"><span>3 Dec</span><span>16 Dec</span></div>
+      <div class="legend"><span><i style="background:var(--teal)"></i>used AI</span><span><i style="background:#E2F8F3"></i>no AI</span></div>
+    </div>
+    <div class="sheet tbl" style="flex:1">
+      <div class="r h"><span>WHAT</span><span>TIMES</span><span>COST</span></div>
+      <div class="r"><span>Open apps and sites</span><span>612</span><span>$0.00</span></div>
+      <div class="r"><span>Emails and messages</span><span>148</span><span>$0.19</span></div>
+      <div class="r"><span>Drawing (Figma, Paint)</span><span>37</span><span>$0.12</span></div>
+      <div class="r"><span>Everything else</span><span>487</span><span>$0.10</span></div>
+    </div>
+  </div>
+</div>
+<div class="win">
+  <div class="top"><div class="brand"><div class="tile"><svg data-wave="idle" width="16" height="14" data-color="#0E1513" data-stroke="30"></svg></div>bungeejump</div>
+    <div class="seg"><a>Now</a><a>History</a><a>Usage</a><a class="on">Settings</a></div><div class="caps"><span><svg width="10" height="10"><path d="M0 5.5h10" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor"/></svg></span></div></div>
+  <div class="body">
+    <div class="sheet grp"><h3>VOICE</h3>
+      <div class="set"><div><b>Microphone</b><span>Realtek Audio</span></div><div class="v sel"><span class="meter"><i style="height:5px"></i><i style="height:11px"></i><i style="height:16px"></i><i style="height:8px"></i><i style="height:4px"></i></span>Realtek ▾</div></div>
+      <div class="set"><div><b>Wake word</b><span>Say it before a command</span></div><div class="v sel">“bungee” ▾</div></div>
+      <div class="set"><div><b>Indian English</b><span>Better for Hinglish and Indian names</span></div><div class="v sw"></div></div>
+    </div>
+    <div class="sheet grp"><h3>BRAIN</h3>
+      <div class="set"><div><b>AI model</b><span>Only used when a command needs it</span></div><div class="v sel">Haiku 5.5 ▾</div></div>
+      <div class="set"><div><b>Ask before sending</b><span>Emails, messages, posts</span></div><div class="v sw"></div></div>
+      <div class="set"><div><b>Learn my routines</b><span>Off: nothing is stored about habits</span></div><div class="v sw off"></div></div>
+    </div>
+    <div class="sheet grp"><h3>KEYS</h3>
+      <div class="set"><div><b>Pause listening</b></div><div class="v"><span class="key">Ctrl</span> <span class="key">Alt</span> <span class="key">Space</span></div></div>
+    </div>
+  </div>
+</div>
+</div></body></html>

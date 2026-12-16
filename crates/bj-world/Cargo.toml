@@ -1,0 +1,10 @@
+[package]
+name = "bj-world"
+description = "Screen Digest: renders platform snapshots into planner text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bj-platform.workspace = true
+regex.workspace = true

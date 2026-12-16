@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>bungeejump · Direction 1 · Line</title>
+<script>// The logo as a live visualiser: drop, then rebounds whose height follows the voice level.
+function wavePath(w, h, amp, phase, mode) {
+  // geometry from the logo (256 grid): drop x=44, baseline 118, radii 40/26/16, dot r15; scaled to w x h box
+  const s = Math.min(w / 200, h / 150), ox = (w - 190 * s) / 2 - 32 * s, oy = (h - 142 * s) / 2 - 28 * s;
+  const X = x => ox + x * s, Y = y => oy + y * s;
+  const k = i => {
+    if (mode === 'idle') return 1;
+    if (mode === 'travel') return 0.55 + 0.45 * Math.sin(phase * 6 - i * 1.3);
+    return Math.max(0.25, Math.min(1.25, amp * (1 - i * 0.12) + 0.2 * Math.sin(phase * 9 + i)));
+  };
+  const r = [40, 26, 16], base = 118;
+  let d = `M${X(44)} ${Y(40)} V${Y(base)}`;
+  let x = 44, dir = [0, 1, 0];
+  r.forEach((ri, i) => { d += ` A${ri * s} ${ri * s * k(i)} 0 0 ${dir[i]} ${X(x + 2 * ri)} ${Y(base)}`; x += 2 * ri; });
+  return { d, dot: [X(208), Y(base)], s };
+}
+function mountWaves() {
+  document.querySelectorAll('svg[data-wave]').forEach(svg => {
+    const w = +svg.getAttribute('width'), h = +svg.getAttribute('height');
+    const mode = svg.dataset.wave, col = svg.dataset.color || 'currentColor', sw = +(svg.dataset.stroke || 24);
+    svg.innerHTML = `<path fill="none" stroke="${col}" stroke-linecap="round" stroke-linejoin="round"/><circle fill="${col}"/>`;
+    const p = svg.querySelector('path'), c = svg.querySelector('circle');
+    const t0 = performance.now();
+    function frame(t) {
+      const ph = (t - t0) / 1000, amp = 0.55 + 0.45 * Math.abs(Math.sin(ph * 2.3) * Math.sin(ph * 5.1 + 1));
+      const g = wavePath(w, h, amp, ph, mode);
+      p.setAttribute('d', g.d); p.setAttribute('stroke-width', sw * g.s);
+      c.setAttribute('cx', g.dot[0]); c.setAttribute('cy', g.dot[1]); c.setAttribute('r', 15 * g.s * (sw / 24));
+      if (mode !== 'idle') requestAnimationFrame(frame);
+    }
+    frame(t0 + 700);
+  });
+}
+addEventListener('DOMContentLoaded', mountWaves);
+</script>
+<style>
+:root{
+  --ground:#0E1513; --raise:#131C19; --line:#1F2B28; --line2:#2A3834;
+  --ink:#E9F0ED; --muted:#8B9B96; --faint:#5E6E69;
+  --teal:#38D6BE; --amber:#F2B33D; --red:#F0705E;
+  --ease:cubic-bezier(.2,.8,.2,1);
+  --sans:"Instrument Sans", "Segoe UI Variable Text", sans-serif; --mono:"Cascadia Mono", Consolas, monospace;
+}
+*{box-sizing:border-box;margin:0}
+body{background:#2a2e2d;font-family:var(--sans);color:var(--ink);padding:36px 40px;width:1440px}
+.board-title{font:600 13px var(--mono);color:#9fb1ab;letter-spacing:.02em;margin-bottom:6px}
+.board-sub{font:400 15px var(--sans);color:#c9d4d0;margin-bottom:26px;max-width:860px}
+.stage{display:flex;gap:40px;align-items:flex-start}
+
+/* window */
+.win{width:900px;height:640px;background:var(--ground);border-radius:8px;border:1px solid #2c3b37;box-shadow:0 30px 70px rgba(0,0,0,.45);overflow:hidden;display:flex;flex-direction:column}
+.top{height:48px;display:flex;align-items:center;padding-left:18px;border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:9px;font:600 14px var(--sans);letter-spacing:-.01em;margin-right:34px}
+.tile{width:20px;height:20px;border-radius:5px;background:var(--teal);display:grid;place-items:center}
+nav{display:flex;gap:26px;height:100%}
+nav a{font:500 13.5px var(--sans);color:var(--muted);text-decoration:none;display:flex;align-items:center;position:relative;transition:color .15s var(--ease)}
+nav a:hover{color:var(--ink)}
+nav a.on{color:var(--ink)}
+nav a.on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--teal)}
+.caps{margin-left:auto;display:flex;height:100%}
+.caps span{width:46px;display:grid;place-items:center;color:var(--muted)}
+.caps span:hover{background:rgba(255,255,255,.06)} .caps span.x:hover{background:#c42b1c;color:#fff}
+
+.now{padding:34px 44px 0}
+.state{font:500 12px var(--mono);color:var(--muted);display:flex;align-items:center;gap:10px}
+.state b{color:var(--teal);font-weight:500}
+.live{display:flex;align-items:center;gap:22px;margin-top:22px}
+.said{font:500 40px/1.08 var(--sans);font-stretch:96%;letter-spacing:-.028em}
+.said .caret{display:inline-block;width:3px;height:36px;background:var(--teal);vertical-align:-5px;margin-left:3px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.hint{margin-top:12px;font:400 14px var(--sans);color:var(--faint)}
+.hint kbd{font:500 12px var(--mono);color:var(--muted);border:1px solid var(--line2);border-radius:4px;padding:1px 5px}
+
+.hist{margin:34px 44px 0}
+.hist h3{font:600 12px var(--mono);color:var(--faint);letter-spacing:.04em;text-transform:uppercase;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.row{display:grid;grid-template-columns:62px 1fr auto;gap:18px;align-items:baseline;padding:13px 0;border-bottom:1px solid var(--line);transition:background .15s var(--ease)}
+.row:hover{background:linear-gradient(90deg,transparent,rgba(255,255,255,.025),transparent)}
+.t{font:400 12.5px var(--mono);color:var(--faint)}
+.q{font:500 15.5px var(--sans);letter-spacing:-.01em}
+.q small{display:block;font:400 13px var(--sans);color:var(--muted);margin-top:3px;letter-spacing:0}
+.r{font:400 12.5px var(--mono);color:var(--muted);text-align:right;white-space:nowrap}
+.ok{color:var(--teal)} .bad{color:var(--red)}
+
+.cmd{margin:auto 44px 26px;height:48px;border:1px solid var(--line2);border-radius:10px;display:flex;align-items:center;padding:0 8px 0 16px;gap:12px;background:var(--raise);transition:border-color .14s var(--ease),box-shadow .14s var(--ease)}
+.cmd:hover{border-color:#3a4c47}
+.cmd .ph{font:400 14.5px var(--sans);color:var(--faint);flex:1}
+.cmd .go{font:500 12px var(--mono);color:var(--muted);border:1px solid var(--line2);border-radius:6px;padding:5px 9px}
+
+/* bars */
+.bars{display:flex;flex-direction:column;gap:22px;padding-top:6px}
+.bars h4{font:600 12px var(--mono);color:#9fb1ab;margin-bottom:8px;letter-spacing:.02em}
+.bar{height:46px;border-radius:23px;background:var(--ground);border:1px solid #26332f;box-shadow:0 10px 28px rgba(0,0,0,.35);display:inline-flex;align-items:center;padding:0 8px 0 14px;gap:12px;font:500 14.5px var(--sans);letter-spacing:-.01em;max-width:480px}
+.bar .m{font:400 12px var(--mono);color:var(--muted)}
+.btn{font:600 13px var(--sans);border-radius:16px;height:32px;padding:0 14px;display:inline-flex;align-items:center;transition:transform .15s var(--ease),background .15s var(--ease)}
+.btn:hover{transform:translateY(-1px)} .btn:active{transform:translateY(1px) scale(.985)}
+.yes{background:var(--teal);color:#0E1513} .no{color:var(--ink);border:1px solid var(--line2)}
+.ico{width:30px;height:30px;border-radius:15px;display:grid;place-items:center;color:var(--muted)}
+.note{font:400 13px var(--sans);color:#aebbb7;max-width:440px;line-height:1.5;margin-top:10px}
+</style></head><body>
+<div class="board-title">DIRECTION 1 · LINE</div>
+<div class="board-sub">Text-led and calm. No sidebar and no cards: the window is your words, big, and a clean history. The logo is the visualiser: its rebounds swell with your voice.</div>
+<div class="stage">
+<div class="win">
+  <div class="top">
+    <div class="brand"><div class="tile"><svg data-wave="idle" width="16" height="14" data-color="#0E1513" data-stroke="30"></svg></div>bungeejump</div>
+    <nav><a class="on">Now</a><a>History</a><a>Usage</a><a>Settings</a></nav>
+    <div class="caps"><span><svg width="10" height="10"><path d="M0 5.5h10" stroke="currentColor"/></svg></span><span><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></span><span class="x"><svg width="10" height="10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor"/></svg></span></div>
+  </div>
+  <div class="now">
+    <div class="state"><b>● Listening</b> Realtek mic · speech on this PC (GPU) · AI: Haiku 5.5</div>
+    <div class="live"><svg data-wave="live" width="96" height="62" data-color="#38D6BE"></svg>
+      <div class="said">Draft an email to Ravi about<br>tomorrow’s demo<span class="caret"></span></div></div>
+    <div class="hint">Say “stop” or press <kbd>Esc</kbd> to cancel · <kbd>Ctrl Alt Space</kbd> to pause</div>
+  </div>
+  <div class="hist">
+    <h3>Today</h3>
+    <div class="row"><span class="t">21:04</span><span class="q">Open Gmail and Chrome<small>Opened mail.google.com in Chrome</small></span><span class="r"><span class="ok">✓</span> 0.2 s · no AI</span></div>
+    <div class="row"><span class="t">20:51</span><span class="q">Draw a circle to the right of the square<small>Figma · ellipse tool, one drag, checked the result</small></span><span class="r"><span class="ok">✓</span> 2.9 s · $0.0004</span></div>
+    <div class="row"><span class="t">20:47</span><span class="q">Open jim<small>Didn’t run it. Did you mean Gmail?</small></span><span class="r"><span class="bad">✕</span> you said no</span></div>
+  </div>
+  <div class="cmd"><span class="ph">Type a command</span><span class="go">Enter ↵</span></div>
+</div>
+
+<div class="bars">
+  <div><h4>BAR · LISTENING (live caption)</h4><div class="bar"><svg data-wave="live" width="34" height="24" data-color="#38D6BE" data-stroke="30"></svg>Open Gmail in Chr<span style="width:2px;height:18px;background:var(--teal);display:inline-block;margin-left:-10px;animation:blink 1s steps(1) infinite"></span><span class="ico">⤢</span></div></div>
+  <div><h4>BAR · WORKING</h4><div class="bar"><svg data-wave="travel" width="34" height="24" data-color="#F2B33D" data-stroke="30"></svg>Opening Chrome<span class="m">0.4 s</span><span class="ico" style="color:var(--ink)">■</span></div></div>
+  <div><h4>BAR · ASKING</h4><div class="bar"><svg data-wave="idle" width="34" height="24" data-color="#F2B33D" data-stroke="30"></svg><span>Did you mean <b style="color:var(--amber);font-weight:600">Gmail</b>?</span><span class="btn yes">Yes</span><span class="btn no">No</span></div></div>
+  <div><h4>BAR · DONE</h4><div class="bar"><svg data-wave="idle" width="34" height="24" data-color="#38D6BE" data-stroke="30"></svg>Opened Gmail in Chrome<span class="m">0.2 s · no AI</span></div></div>
+  <div class="note">No box around the bar: only the capsule and its shadow. Colour carries the state: teal is listening, amber is working or waiting for you, red is a failure. The pill grows with its text.</div>
+</div>
+</div>
+</body></html>

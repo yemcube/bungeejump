@@ -1,0 +1,6 @@
+{"do":"toggle","target":{"role":"checkbox","name":"Advanced view"},"state":true,"then":{"appears":{"role":"edit","name_re":"Search for"}}}
+{"do":"set_value","target":{"role":"edit","name":"Search for :"},"text":"euro"}
+{"do":"press","target":{"role":"button","name":"Search"}}
+{"do":"wait","ms":300}
+{"do":"toggle","target":{"role":"checkbox","name":"Advanced view"},"state":false}
+{"done":{}}
