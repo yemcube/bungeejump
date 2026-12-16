@@ -15,6 +15,7 @@ mod agent;
 mod icon_art;
 mod mascot;
 mod motion;
+mod onboard;
 mod ui;
 
 use agent::{AskKind, Event, HeardKind, Job, Meter, RunCfg, Shared, Source, Verify, VoiceConfig};
@@ -61,6 +62,12 @@ struct Settings {
     show_targets: bool,
     compact: bool,
     pos: Option<(f32, f32)>,
+    /// AI provider chosen in the app ("" = use `.env`). The key lives in the OS credential store.
+    provider: String,
+    model: String,
+    base_url: String,
+    /// The first-run steps were completed.
+    onboarded: bool,
 }
 
 impl Default for Settings {
@@ -79,6 +86,10 @@ impl Default for Settings {
             show_targets: true,
             compact: true,
             pos: None,
+            provider: String::new(),
+            model: String::new(),
+            base_url: String::new(),
+            onboarded: false,
         }
     }
 }
@@ -103,6 +114,10 @@ impl Settings {
             background: b("background", d.background),
             show_targets: b("show_targets", d.show_targets),
             compact: b("compact", d.compact),
+            provider: v["provider"].as_str().unwrap_or_default().to_string(),
+            model: v["model"].as_str().unwrap_or_default().to_string(),
+            base_url: v["base_url"].as_str().unwrap_or_default().to_string(),
+            onboarded: b("onboarded", d.onboarded),
             pos: match (v["x"].as_f64(), v["y"].as_f64()) {
                 (Some(x), Some(y)) => Some((x as f32, y as f32)),
                 _ => None,
@@ -115,6 +130,7 @@ impl Settings {
             "fast_model": self.fast_model, "live_captions": self.live_captions, "takeover": self.takeover, "mode": self.mode,
             "background": self.background, "show_targets": self.show_targets, "compact": self.compact,
             "x": self.pos.map(|p| p.0), "y": self.pos.map(|p| p.1),
+            "provider": self.provider, "model": self.model, "base_url": self.base_url, "onboarded": self.onboarded,
         })
         .to_string()
     }
@@ -133,6 +149,15 @@ impl Settings {
                 _ => Verify::Smart,
             },
         }
+    }
+    /// The provider the app chose, or None to use `.env`.
+    fn provider_cfg(&self) -> Option<bj_brain::providers::ProviderConfig> {
+        (!self.provider.is_empty()).then(|| bj_brain::providers::ProviderConfig {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            key: None,
+        })
     }
     /// Settings that need the voice thread restarted.
     fn voice_key(&self) -> (Option<String>, u32, bool, bool, bool) {
@@ -248,6 +273,10 @@ struct App {
     win_w: f32,
     center_x: Option<f32>,
     usage: Option<(bj_exec::usage::Summary, Instant)>,
+    /// First run and Settings → AI provider.
+    form: onboard::ProviderForm,
+    onboard_step: usize,
+    onboard_shown: Instant,
 }
 
 fn icon_rgba(size: u32) -> Vec<u8> {
@@ -346,10 +375,16 @@ impl App {
             let _ = std::env::set_current_dir(&root);
         }
         let mut settings = Settings::load(cc.storage);
+        if std::env::args().any(|a| a == "--onboarding") {
+            settings.onboarded = false;
+        }
         if open_window_flag() {
             settings.compact = false;
         } else if std::env::args().any(|a| a == "--bar") {
             settings.compact = true;
+        } else if !settings.onboarded {
+            // First run: the window opens to say hello.
+            settings.compact = false;
         }
         let (etx, erx) = std::sync::mpsc::channel();
         let (jtx, jrx) = std::sync::mpsc::channel();
@@ -366,12 +401,15 @@ impl App {
             speaker: bj_voice::tts::Speaker::new(mute, true),
             run: Mutex::new(settings.run_cfg()),
             wake_now: AtomicBool::new(false),
+            planner: Mutex::new(None),
         });
+        shared.set_provider(settings.provider_cfg());
         agent::set_takeover(settings.takeover);
         agent::spawn_agent(shared.clone(), jrx);
         agent::spawn_hotkey(shared.clone());
         let (tray_tx, tray_rx) = std::sync::mpsc::channel();
         let tray = make_tray(tray_tx, cc.egui_ctx.clone());
+        let form = onboard::ProviderForm::from_settings(&settings.provider, &settings.model, &settings.base_url);
         let mut app = App {
             shared,
             events: erx,
@@ -412,8 +450,17 @@ impl App {
             win_w: PILL_MIN + 2.0 * MARGIN,
             center_x: None,
             usage: None,
+            form,
+            // BJ_OB_STEP=n opens onboarding at step n (screenshots, testing).
+            onboard_step: std::env::var("BJ_OB_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            onboard_shown: Instant::now(),
         };
         app.start_voice();
+        if app.onboard_step > 0 {
+            let step = app.onboard_step;
+            app.onboard_step = 0;
+            app.onboard_go(&cc.egui_ctx, step);
+        }
         app
     }
 
@@ -506,6 +553,10 @@ impl App {
         if self.settings.voice_key() != before.voice_key() {
             self.start_voice();
         }
+        if self.settings.provider_cfg() != before.provider_cfg() {
+            self.planner = None;
+            self.shared.set_provider(self.settings.provider_cfg());
+        }
     }
 
     fn set_compact(&mut self, ctx: &egui::Context, on: bool) {
@@ -588,6 +639,7 @@ impl App {
 
     fn pump(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.events.try_recv() {
+            onboard::note_event(self, &e);
             match e {
                 Event::AgentReady { planner, error } => {
                     self.planner = Some(match planner {
@@ -1283,7 +1335,7 @@ impl App {
                     Page::Now => self.now_page(ui, fresh),
                     Page::History => self.history_page(ui),
                     Page::Usage => self.usage_page(ui, fresh),
-                    Page::Settings => self.settings_page(ui),
+                    Page::Settings => self.settings_page(ui, fresh),
                 }
             });
         }
@@ -1650,11 +1702,17 @@ impl App {
         });
     }
 
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
+    fn settings_page(&mut self, ui: &mut egui::Ui, fresh: bool) {
         let t = self.theme.clone();
         let mut s = self.settings.clone();
         let mut toast = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // Opens at the top (egui would otherwise keep a scroll target from the first layout pass).
+        let mut area = egui::ScrollArea::vertical().id_salt("settings-scroll").auto_shrink([false, false]);
+        if fresh {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| {
+            self.provider_settings(ui);
             ui::label_caps(ui, "Listening", &t);
             ui.add_space(6.0);
             ui::sheet(ui, &t, |ui| {
@@ -1730,7 +1788,6 @@ impl App {
                     ui::kv(ui, "Speech detector", if v.neural { "Silero (ignores noise and music)" } else { "loudness" }, &t);
                 }
                 ui::kv(ui, "Hotkey", "Ctrl+Alt+Space: listen now", &t);
-                ui::kv(ui, "AI provider", "BJ_PROVIDER and BJ_PLANNER_MODEL in .env", &t);
                 ui::kv(ui, "Animations", if motion::reduced(ui.ctx()) { "reduced (Windows setting)" } else { "on" }, &t);
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -1765,6 +1822,10 @@ impl App {
                 self.toast(m);
             }
         }
+        // The provider section applies its own changes; keep them.
+        s.provider = self.settings.provider.clone();
+        s.model = self.settings.model.clone();
+        s.base_url = self.settings.base_url.clone();
         self.apply(s);
     }
 }
@@ -1936,6 +1997,8 @@ impl eframe::App for App {
         egui::CentralPanel::default_margins().frame(egui::Frame::NONE).show(ui, |ui| {
             if self.settings.compact {
                 self.bar(ui);
+            } else if !self.settings.onboarded && self.demo.is_none() {
+                self.onboarding(ui);
             } else {
                 self.full(ui);
             }
@@ -2024,15 +2087,17 @@ fn open_window_flag() -> bool {
     std::env::args().skip(1).any(|a| a == "--window" || a == "-w")
 }
 
+/// No saved "onboarded" (a new install), or `--onboarding`.
+fn first_run(saved_app_ron: &str) -> bool {
+    std::env::args().any(|a| a == "--onboarding") || !saved_app_ron.contains("\\\"onboarded\\\":true")
+}
+
 fn main() -> eframe::Result {
     let icon = egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 };
     // Read the saved layout early so the first frame already has the right shape.
-    let compact = eframe::storage_dir("bungeejump")
-        .and_then(|d| std::fs::read_to_string(d.join("app.ron")).ok())
-        .map(|s| !s.contains("\\\"compact\\\":false"))
-        .unwrap_or(true)
-        && !open_window_flag()
-        || std::env::args().any(|a| a == "--bar");
+    let saved = eframe::storage_dir("bungeejump").and_then(|d| std::fs::read_to_string(d.join("app.ron")).ok()).unwrap_or_default();
+    let compact = std::env::args().any(|a| a == "--bar")
+        || (!open_window_flag() && !first_run(&saved) && !saved.contains("\\\"compact\\\":false"));
     let vb = egui::ViewportBuilder::default().with_title("bungeejump").with_icon(Arc::new(icon)).with_transparent(true);
     let vb = if compact {
         vb.with_inner_size(Vec2::new(PILL_MIN + 2.0 * MARGIN, PILL_H + 2.0 * MARGIN)).with_decorations(false).with_resizable(false).with_always_on_top().with_taskbar(false)

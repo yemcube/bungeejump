@@ -21,7 +21,16 @@ build also needs the CUDA 11.8 toolkit; `build.cmd` sets up the MSVC environment
 has no CUDA MSBuild integration. The GPU binaries load `cudart64_110.dll`, `cublas64_11.dll` and
 `cublasLt64_11.dll` at start-up (on PATH, or next to the exe as in the packaged zip).
 
-### AI provider (`.env`)
+### AI provider
+
+Pick it in the app: on first run (onboarding) or in **Settings → AI provider**. Choose Claude, OpenAI,
+Ollama, LM Studio, OpenRouter, Gemini, Groq, DeepSeek or any OpenAI-compatible endpoint, paste a key
+(local servers need none) and press **Connect**: the app lists the provider's models (no tokens used)
+and switches the running planner at once. Keys are kept in the OS credential store (Windows Credential
+Manager / macOS Keychain, entry `bungeejump:<provider>`), never in a file. The CLI and the app also read
+keys saved there.
+
+Without a provider set in the app, `.env` is used:
 
 | `BJ_PROVIDER` | Notes |
 |---|---|
@@ -141,6 +150,9 @@ Motion: everything moves on damped springs (`crates/bj-gui/src/motion.rs`, stepp
 frame, so it looks the same at 60 or 144 Hz), and the character lives in `mascot.rs`. The app draws only
 while something moves, at display rate (about 1 ms of CPU per frame), and otherwise wakes twice a second
 (under 0.5 % of one core). Windows' "Animation effects" setting off means no motion.
+
+First run opens the window for a four-step welcome: hello, pick the AI provider (checked live), a voice
+check where the character listens with you, and things to try. `--onboarding` shows it again.
 
 Flags: `--window` starts with the full window, `--bar` with the pill, `--page history|usage|settings` opens that
 page, `--demo` plays every state in a loop (no microphone needed). `BJ_TRACE_REPAINT=1` logs what asked for each

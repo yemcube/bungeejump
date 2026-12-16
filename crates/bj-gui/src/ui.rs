@@ -19,6 +19,7 @@ pub mod icon {
     pub const RESTORE: char = '\u{E923}';
     pub const CLOSE: char = '\u{E8BB}';
     pub const KEYBOARD: char = '\u{E765}';
+    pub const CHECK: char = '\u{E73E}';
 }
 
 #[derive(Clone)]
@@ -629,4 +630,91 @@ pub fn bar_chart(ui: &mut egui::Ui, data: &[(u64, f64)], t: &Theme, restart: boo
     if let Some(i) = hovered {
         resp.on_hover_text_at_pointer(tip(i, &data[i]));
     }
+}
+
+/// A rounded text field with a teal focus ring. `password` hides what is typed.
+pub fn text_field(ui: &mut egui::Ui, text: &mut String, hint: &str, password: bool, k: &str, t: &Theme) -> Response {
+    let h = 42.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let id = egui::Id::unique(("field", k));
+    let ctx = ui.ctx().clone();
+    let focused = ui.memory(|m| m.has_focus(id));
+    let f = motion::animate(&ctx, id.with("f"), if focused { 1.0 } else { 0.0 }, Feel::SMOOTH);
+    let p = ui.painter().clone();
+    if f > 0.01 {
+        p.rect_filled(rect.expand(3.5 * f), CornerRadius::same(15), alpha(t.teal, 0.28 * f));
+    }
+    p.rect(rect, CornerRadius::same(12), t.sheet, Stroke::new(1.0, mix(t.line2, t.teal_ink, f)), egui::StrokeKind::Inside);
+    let inner = rect.shrink2(Vec2::new(14.0, 4.0));
+    let font = if password && !text.is_empty() { mono_font(14.0) } else { body(14.5) };
+    ui.put(
+        inner,
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .password(password)
+            .frame(egui::Frame::NONE)
+            .hint_text(egui::RichText::new(hint).color(t.faint))
+            .font(font)
+            .text_color(t.ink)
+            .align(egui::Align2::LEFT_CENTER)
+            .desired_width(inner.width()),
+    )
+}
+
+/// A selectable card: title, a line of text and an optional badge. Lifts on hover; the
+/// selected one gets an ink outline that draws in.
+pub fn choice_card(ui: &mut egui::Ui, rect: Rect, title: &str, blurb: &str, badge: &str, selected: bool, t: &Theme, k: &str) -> Response {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::unique(("card", k));
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (h, pr) = hover_press(&ctx, id.with("hp"), &resp);
+    let s = motion::animate(&ctx, id.with("sel"), if selected { 1.0 } else { 0.0 }, Feel::BOUNCY);
+    let r = rect.translate(Vec2::new(0.0, -2.0 * h + 1.0 * pr)).shrink(pr * 1.5);
+    let p = ui.painter().clone();
+    if h > 0.01 {
+        p.rect_filled(r.translate(Vec2::new(0.0, 3.0)), CornerRadius::same(14), alpha(t.ink, 0.05 * h));
+    }
+    p.rect(r, CornerRadius::same(14), mix(t.sheet, t.mint, s * 0.6), Stroke::new(1.0 + 1.0 * s.clamp(0.0, 1.0), mix(t.line, t.ink, s.clamp(0.0, 1.0))), egui::StrokeKind::Inside);
+    let clip = p.with_clip_rect(r.shrink(2.0));
+    let title_g = clip.text(r.left_top() + Vec2::new(16.0, 14.0), egui::Align2::LEFT_TOP, title, semi(15.0), t.ink);
+    if !badge.is_empty() {
+        let g = clip.layout_no_wrap(badge.to_string(), mono_font(10.0), t.teal_ink);
+        let b = Rect::from_min_size(Pos2::new(title_g.right() + 8.0, title_g.center().y - 9.0), g.size() + Vec2::new(12.0, 6.0));
+        clip.rect_filled(b, CornerRadius::same(9), t.mint);
+        clip.galley(b.center() - g.size() / 2.0, g, t.teal_ink);
+    }
+    let g = clip.layout(blurb.to_string(), body(12.5), t.muted, r.width() - 32.0);
+    clip.galley(Pos2::new(r.left() + 16.0, title_g.bottom() + 5.0), g, t.muted);
+    // The check that pops in on the selected card.
+    if s > 0.02 {
+        let c = Pos2::new(r.right() - 20.0, r.top() + 21.0);
+        clip.circle_filled(c, 9.0 * s, t.ink);
+        glyph(&clip, c + Vec2::new(0.0, 0.5), icon::CHECK, 10.0 * s.clamp(0.0, 1.2), alpha(t.paper_on_ink, s.clamp(0.0, 1.0)));
+    }
+    resp
+}
+
+/// Step dots; the current one stretches into a pill (springs, so it slides between steps).
+pub fn progress_dots(ui: &egui::Ui, center: Pos2, n: usize, current: usize, color: Color32) {
+    let ctx = ui.ctx().clone();
+    let p = ui.painter();
+    let (dot, gap, wide) = (7.0, 8.0, 24.0);
+    let total = dot * (n as f32 - 1.0) + wide + gap * (n as f32 - 1.0);
+    let mut x = center.x - total / 2.0;
+    for i in 0..n {
+        let w = motion::animate(&ctx, egui::Id::unique(("dot", i)), if i == current { wide } else { dot }, Feel::BOUNCY).max(dot * 0.6);
+        let a = if i == current { 1.0 } else if i < current { 0.55 } else { 0.25 };
+        p.rect_filled(Rect::from_min_size(Pos2::new(x, center.y - dot / 2.0), Vec2::new(w, dot)), CornerRadius::same(4), alpha(color, a));
+        x += w + gap;
+    }
+}
+
+/// Three dots that bob in turn: "working on it".
+pub fn busy_dots(ui: &egui::Ui, left_mid: Pos2, color: Color32) {
+    let now = ui.input(|i| i.time);
+    for i in 0..3 {
+        let ph = (now * 7.0 - i as f64 * 0.7).sin() as f32;
+        ui.painter().circle_filled(left_mid + Vec2::new(i as f32 * 9.0 + 3.0, -2.5 * ph.max(0.0)), 3.0, alpha(color, 0.45 + 0.4 * ph.max(0.0)));
+    }
+    ui.ctx().request_repaint();
 }

@@ -2,6 +2,7 @@
 //! Rust has no official Anthropic SDK, so this speaks the Messages API over HTTPS directly.
 
 pub mod program;
+pub mod providers;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -193,6 +194,7 @@ Describe nothing; output only the program.";
 /// - `BJ_BASE_URL` = OpenAI-compatible endpoint (overrides the provider default)
 /// - keys: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
 ///   `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, or `BJ_API_KEY` for any of them
+/// Keys saved by the app (OS credential store) are used when `.env` has none.
 pub fn planner_from_env() -> Result<std::sync::Arc<dyn Planner>> {
     load_dotenv();
     let provider = std::env::var("BJ_PROVIDER").unwrap_or_default().to_lowercase();
@@ -231,18 +233,25 @@ impl OpenAiPlanner {
         if base.is_empty() {
             bail!("BJ_PROVIDER=custom needs BJ_BASE_URL (an OpenAI-compatible /v1 endpoint)");
         }
-        let key = std::env::var("BJ_API_KEY").ok().or_else(|| (!key_var.is_empty()).then(|| std::env::var(key_var).ok()).flatten());
+        let key = std::env::var("BJ_API_KEY")
+            .ok()
+            .or_else(|| (!key_var.is_empty()).then(|| std::env::var(key_var).ok()).flatten())
+            .or_else(|| providers::secrets::get(provider));
         if !key_var.is_empty() && key.is_none() {
             bail!("{provider} needs an API key: set {key_var} (or BJ_API_KEY) in .env");
         }
         let model = std::env::var("BJ_PLANNER_MODEL").ok().filter(|m| !m.starts_with("claude"))
             .ok_or_else(|| anyhow!("set BJ_PLANNER_MODEL to a {provider} model name"))?;
+        Self::new(provider, &base, key, &model)
+    }
+
+    pub fn new(provider: &str, base: &str, key: Option<String>, model: &str) -> Result<Self> {
         let local = base.contains("localhost") || base.contains("127.0.0.1");
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(if local { 180 } else { 60 }))
             .tcp_nodelay(true)
             .build()?;
-        Ok(Self { provider: provider.to_string(), base: base.trim_end_matches('/').to_string(), key, model, http })
+        Ok(Self { provider: provider.to_string(), base: base.trim_end_matches('/').to_string(), key, model: model.to_string(), http })
     }
 
     fn body(&self, req: &PlanRequest) -> Value {
@@ -366,8 +375,16 @@ pub struct AnthropicPlanner {
 impl AnthropicPlanner {
     pub fn from_env() -> Result<Self> {
         load_dotenv();
-        let key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| anyhow!("ANTHROPIC_API_KEY is not set (env or .env)"))?;
+        let key = std::env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())
+            .or_else(|| providers::secrets::get("anthropic"))
+            .ok_or_else(|| anyhow!("no Claude API key: add one in the app (Settings → AI provider) or set ANTHROPIC_API_KEY in .env"))?;
         let model = std::env::var("BJ_PLANNER_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+        Self::new(key, model)
+    }
+
+    pub fn new(key: String, model: String) -> Result<Self> {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(60))
             .tcp_nodelay(true)

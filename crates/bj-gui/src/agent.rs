@@ -97,6 +97,8 @@ pub struct Shared {
     pub run: Mutex<RunCfg>,
     /// Set by the hotkey: treat the next sentence as a command (like saying the wake word).
     pub wake_now: AtomicBool,
+    /// The AI planner in use (swapped live when the provider changes in the app).
+    pub planner: Mutex<Option<Arc<dyn Planner>>>,
 }
 
 impl Shared {
@@ -121,6 +123,30 @@ impl Shared {
             false
         }
     }
+    /// Use this provider from now on (`None`: the `.env` settings). Builds the planner on a
+    /// background thread and reports the result as `AgentReady`.
+    pub fn set_provider(self: &Arc<Self>, cfg: Option<bj_brain::providers::ProviderConfig>) {
+        let sh = self.clone();
+        std::thread::spawn(move || {
+            let built = match &cfg {
+                Some(c) if !c.provider.is_empty() => bj_brain::providers::planner_from_config(c),
+                _ => bj_brain::planner_from_env(),
+            };
+            let (name, error) = match built {
+                Ok(pl) => {
+                    let name = pl.name();
+                    *sh.planner.lock().unwrap() = Some(pl);
+                    (Some(name), None)
+                }
+                Err(e) => {
+                    *sh.planner.lock().unwrap() = None;
+                    (None, Some(format!("{e:#}")))
+                }
+            };
+            sh.send(Event::AgentReady { planner: name, error });
+        });
+    }
+
     pub fn asking(&self) -> bool {
         self.pending.lock().unwrap().is_some()
     }
@@ -212,20 +238,18 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                     return;
                 }
             };
-            let (planner, error) = match bj_brain::planner_from_env() {
-                Ok(pl) => (Some(pl), None),
-                Err(e) => (None, Some(format!("{e:#}"))),
-            };
-            if let Some(pl) = planner.clone() {
-                // Keep the connection warm so the first planner call does not pay for it.
-                std::thread::spawn(move || loop {
+            // Keep the planner's connection warm so the first call does not pay for it (whichever
+            // planner is current: the app can switch providers at any time).
+            let sh = shared.clone();
+            std::thread::spawn(move || loop {
+                let pl = sh.planner.lock().unwrap().clone();
+                if let Some(pl) = pl {
                     pl.warm();
-                    std::thread::sleep(Duration::from_secs(45));
-                });
-            }
-            shared.send(Event::AgentReady { planner: planner.as_ref().map(|p| p.name()), error });
-            let planner: Option<Arc<dyn Planner>> = planner;
+                }
+                std::thread::sleep(Duration::from_secs(45));
+            });
             for job in jobs {
+                let planner: Option<Arc<dyn Planner>> = shared.planner.lock().unwrap().clone();
                 shared.busy.store(true, Ordering::SeqCst);
                 shared.send(Event::Started { id: job.id });
                 // Double-check what was heard before acting on it.
