@@ -7,7 +7,7 @@ use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn path() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("bungeejump").join("usage.jsonl")
+    bj_platform::data_dir().join("usage.jsonl")
 }
 
 /// USD per million tokens: (input, output, cache read, cache write). None = unknown price.
@@ -171,7 +171,38 @@ fn local_offset_secs() -> i64 {
         -(tz as i64)
     }
 }
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn local_offset_secs() -> i64 {
+    // localtime_r fills tm_gmtoff (seconds east of UTC, DST included). The struct is declared up to
+    // tm_gmtoff, with room to spare for the fields after it on every Unix.
+    #[repr(C)]
+    struct Tm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+        tm_gmtoff: std::ffi::c_long,
+        _rest: [usize; 4],
+    }
+    extern "C" {
+        fn time(t: *mut i64) -> i64;
+        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    unsafe {
+        let now = time(std::ptr::null_mut());
+        let mut tm: Tm = std::mem::zeroed();
+        if localtime_r(&now, &mut tm).is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff as i64
+    }
+}
+#[cfg(not(any(windows, unix)))]
 fn local_offset_secs() -> i64 {
     0
 }

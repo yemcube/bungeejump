@@ -598,6 +598,11 @@ impl App {
             ("Turn the volume down to 20", "instant, no AI needed"),
             ("Find the invoice PDF in Downloads", "opens the folder and selects it"),
         ];
+        #[cfg(target_os = "macos")]
+        {
+            mac_permissions(ui, &t);
+            ui.add_space(14.0);
+        }
         let w = ui.available_width();
         for (i, (say, what)) in examples.iter().enumerate() {
             let appear = motion::animate_from(&ctx, kid(("ob-ex", i)), 0.0, if self.onboard_shown.elapsed() > Duration::from_millis(120 + 90 * i as u64) { 1.0 } else { 0.0 }, Feel::BOUNCY);
@@ -622,6 +627,49 @@ impl App {
             }
             ui.label(egui::RichText::new("listen now · press twice to pause").size(13.0).color(t.muted));
         });
+    }
+}
+
+/// macOS: the permissions bungeejump needs, with their live state and a shortcut to each pane of
+/// System Settings. Accessibility is required; Screen Recording only for the screenshot fallback.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_permissions(ui: &mut egui::Ui, t: &ui::Theme) {
+    let ax = bj_platform::mac::trusted(false);
+    let sc = bj_platform::mac::screen_capture_allowed();
+    let on = |ui: &mut egui::Ui| {
+        ui.label(egui::RichText::new("Allowed").font(ui::semi(13.5)).color(t.teal_ink));
+    };
+    ui::sheet(ui, t, |ui| {
+        let sub = if ax { "I can see and press things in your apps" } else { "Required: turn bungeejump on in the list, then come back" };
+        ui::row(ui, "Accessibility", sub, t, |ui| {
+            if ax {
+                on(ui);
+            } else if ui::button(ui, "Open settings", Btn::Teal, t).clicked() {
+                bj_platform::mac::trusted(true);
+                open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+            }
+        });
+        ui::divider(ui, t);
+        let sub = if sc { "I can look at apps that don't describe themselves" } else { "Optional: for apps I can't read (canvases, games)" };
+        ui::row(ui, "Screen Recording", sub, t, |ui| {
+            if sc {
+                on(ui);
+            } else if ui::button(ui, "Open settings", Btn::Ghost, t).clicked() {
+                bj_platform::mac::request_screen_capture();
+                open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+            }
+        });
+    });
+    // The state changes in System Settings: look again every second.
+    ui.ctx().request_repaint_after(Duration::from_secs(1));
+}
+
+/// The listen-now hotkey, as text ("Ctrl+Alt+Space" or "⌃⌥Space").
+pub fn hotkey_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌃⌥Space"
+    } else {
+        "Ctrl+Alt+Space"
     }
 }
 

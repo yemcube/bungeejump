@@ -58,20 +58,23 @@ fn chime() {
     std::thread::spawn(|| unsafe {
         let _ = windows::Win32::System::Diagnostics::Debug::Beep(1046, 60);
     });
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(|| {
+        let _ = std::process::Command::new("/usr/bin/afplay")
+            .args(["-v", "0.35", "/System/Library/Sounds/Tink.aiff"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
 }
 
 fn kill_request() {
-    #[cfg(windows)]
-    bj_platform::win::kill::request();
+    bj_platform::kill::request();
 }
 
 fn task_running() -> bool {
-    #[cfg(windows)]
-    {
-        bj_platform::win::kill::armed()
-    }
-    #[cfg(not(windows))]
-    false
+    bj_platform::kill::armed()
 }
 
 /// Speakable version of a Safety Gate reason.

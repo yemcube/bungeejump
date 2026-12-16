@@ -10,7 +10,8 @@ use crate::motion::{self, Feel};
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Stroke, Vec2};
 use std::sync::Arc;
 
-/// Segoe Fluent Icons code points.
+/// Segoe Fluent Icons code points. Where that font is missing (macOS) [`glyph`] draws these
+/// as vector shapes instead.
 pub mod icon {
     pub const EXPAND: char = '\u{E740}';
     pub const SEND: char = '\u{E724}';
@@ -20,6 +21,7 @@ pub mod icon {
     pub const CLOSE: char = '\u{E8BB}';
     pub const KEYBOARD: char = '\u{E765}';
     pub const CHECK: char = '\u{E73E}';
+    pub const FORWARD: char = '\u{E72A}';
 }
 
 #[derive(Clone)]
@@ -98,21 +100,30 @@ pub fn install(ctx: &egui::Context) {
     };
     fonts.font_data.insert("instrument".into(), weight(420.0));
     fonts.font_data.insert("instrument-sb".into(), weight(600.0));
-    let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
+    let dirs: Vec<std::path::PathBuf> = if cfg!(target_os = "macos") {
+        ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"].iter().map(std::path::PathBuf::from).collect()
+    } else {
+        vec![std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts")]
+    };
     let mut load = |name: &str, files: &[&str]| -> bool {
-        for f in files {
-            if let Ok(b) = std::fs::read(dir.join(f)) {
-                fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(b)));
-                return true;
+        for d in &dirs {
+            for f in files {
+                if let Ok(b) = std::fs::read(d.join(f)) {
+                    fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(b)));
+                    return true;
+                }
             }
         }
         false
     };
-    // Fallbacks for scripts Instrument Sans lacks (Devanagari for Hindi captions, symbols).
-    let segoe = load("segoe", &["segoeui.ttf"]);
-    let nirmala = load("nirmala", &["Nirmala.ttc", "Nirmala.ttf"]);
+    // Fallbacks for scripts Instrument Sans lacks (Devanagari for Hindi captions, symbols): the
+    // Windows fonts, or their macOS counterparts (San Francisco, Kohinoor Devanagari, SF Mono).
+    let segoe = load("segoe", &["segoeui.ttf", "SFNS.ttf", "Helvetica.ttc"]);
+    let nirmala = load("nirmala", &["Nirmala.ttc", "Nirmala.ttf", "Kohinoor.ttc", "DevanagariMT.ttc"]);
+    let symbols = cfg!(target_os = "macos") && load("symbols", &["Apple Symbols.ttf"]);
     let icon_font = load("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
-    let mono_font = load("cascadia", &["CascadiaMono.ttf", "consola.ttf"]);
+    ICON_FONT.store(icon_font, std::sync::atomic::Ordering::Relaxed);
+    let mono_font = load("cascadia", &["CascadiaMono.ttf", "consola.ttf", "SFNSMono.ttf", "Menlo.ttc"]);
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let tail = |first: &str| {
         let mut v = vec![first.to_string()];
@@ -121,6 +132,9 @@ pub fn install(ctx: &egui::Context) {
         }
         if nirmala {
             v.push("nirmala".into());
+        }
+        if symbols {
+            v.push("symbols".into());
         }
         v.extend(defaults.iter().cloned());
         if icon_font {
@@ -203,8 +217,69 @@ pub fn luma(c: Color32) -> f32 {
     (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
 }
 
+/// True when the Segoe icon font was found (Windows).
+static ICON_FONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn glyph(p: &egui::Painter, c: Pos2, g: char, size: f32, color: Color32) {
-    p.text(c, egui::Align2::CENTER_CENTER, g, FontId::new(size, icons()), color);
+    if ICON_FONT.load(std::sync::atomic::Ordering::Relaxed) || !vector_glyph(p, c, g, size, color) {
+        p.text(c, egui::Align2::CENTER_CENTER, g, FontId::new(size, icons()), color);
+    }
+}
+
+/// The app's icons as strokes, for systems without Segoe Fluent Icons. False for unknown glyphs.
+fn vector_glyph(p: &egui::Painter, c: Pos2, g: char, size: f32, color: Color32) -> bool {
+    let s = size * 0.5; // half extent
+    let w = (size * 0.09).max(1.0);
+    let st = Stroke::new(w, color);
+    let pt = |x: f32, y: f32| Pos2::new(c.x + x * s, c.y + y * s);
+    let line = |pts: &[(f32, f32)]| p.add(egui::Shape::line(pts.iter().map(|&(x, y)| pt(x, y)).collect(), st));
+    match g {
+        icon::MINIMIZE => {
+            line(&[(-0.75, 0.0), (0.75, 0.0)]);
+        }
+        icon::MAXIMIZE => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.7, -0.7), pt(0.7, 0.7)), CornerRadius::same((size * 0.08) as u8), st, egui::StrokeKind::Middle);
+        }
+        icon::RESTORE => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.7, -0.4), pt(0.4, 0.7)), CornerRadius::same((size * 0.06) as u8), st, egui::StrokeKind::Middle);
+            line(&[(-0.4, -0.4), (-0.4, -0.7), (0.7, -0.7), (0.7, 0.4), (0.4, 0.4)]);
+        }
+        icon::CLOSE => {
+            line(&[(-0.7, -0.7), (0.7, 0.7)]);
+            line(&[(0.7, -0.7), (-0.7, 0.7)]);
+        }
+        icon::CHECK => {
+            line(&[(-0.75, 0.05), (-0.25, 0.55), (0.75, -0.55)]);
+        }
+        icon::FORWARD => {
+            line(&[(-0.75, 0.0), (0.75, 0.0)]);
+            line(&[(0.2, -0.55), (0.75, 0.0), (0.2, 0.55)]);
+        }
+        icon::SEND => {
+            // A paper plane pointing right.
+            p.add(egui::Shape::closed_line(vec![pt(-0.8, -0.75), pt(0.85, 0.0), pt(-0.8, 0.75), pt(-0.45, 0.0)], st));
+            line(&[(-0.45, 0.0), (0.2, 0.0)]);
+        }
+        icon::EXPAND => {
+            // Two diagonal arrows pointing to opposite corners.
+            line(&[(0.15, -0.75), (0.75, -0.75), (0.75, -0.15)]);
+            line(&[(0.75, -0.75), (0.2, -0.2)]);
+            line(&[(-0.15, 0.75), (-0.75, 0.75), (-0.75, 0.15)]);
+            line(&[(-0.75, 0.75), (-0.2, 0.2)]);
+        }
+        icon::KEYBOARD => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.9, -0.55), pt(0.9, 0.55)), CornerRadius::same((size * 0.1) as u8), st, egui::StrokeKind::Middle);
+            let r = w * 0.6;
+            for y in [-0.2, 0.1] {
+                for i in 0..5 {
+                    p.circle_filled(pt(-0.56 + 0.28 * i as f32, y), r, color);
+                }
+            }
+            line(&[(-0.35, 0.35), (0.35, 0.35)]);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Hover (0..1, springy) and press (0..1) state of a response, for lift and sink.

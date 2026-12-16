@@ -74,14 +74,7 @@ fn opt(args: &mut Vec<String>, name: &str) -> Option<String> {
 }
 
 fn platform() -> Result<Box<dyn Platform>> {
-    #[cfg(windows)]
-    {
-        Ok(Box::new(bj_platform::win::WinPlatform::new()?))
-    }
-    #[cfg(not(windows))]
-    {
-        bail!("this build has no backend for this OS yet")
-    }
+    bj_platform::native()
 }
 
 fn pick_window(p: &mut dyn Platform, title: Option<&str>) -> Result<WindowInfo> {
@@ -191,8 +184,7 @@ fn real_main() -> Result<()> {
     let background = flag(&mut args, "--background");
     let show_targets = flag(&mut args, "--show");
     if flag(&mut args, "--takeover") {
-        #[cfg(windows)]
-        bj_platform::win::kill::set_takeover(true);
+        bj_platform::kill::set_takeover(true);
     }
     let opts = Options { yes, verbose: !quiet, mode, background, show_targets, ..Default::default() };
     if args[0] == "listen" {

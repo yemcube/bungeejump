@@ -16,3 +16,7 @@ cuda = ["whisper-rs/cuda"]
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+# Apple GPU speech recognition (Metal), always on for macOS builds.
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { version = "0.16", features = ["metal"] }

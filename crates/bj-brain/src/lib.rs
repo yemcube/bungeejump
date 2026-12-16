@@ -13,6 +13,40 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_MODEL: &str = "claude-haiku-5-5";
 
+/// The system prompt for this OS: [`SYSTEM`] on Windows; on macOS the same prompt with the
+/// Mac-specific parts swapped and [`MAC_NOTE`] added. Static either way (prompt caching).
+pub fn system_prompt() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        static P: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        P.get_or_init(|| {
+            let s = SYSTEM
+                .replace("operates Windows apps for the user", "operates macOS apps for the user")
+                .replace(
+                    "7. Never use the Windows key, alt+tab or other global shortcuts;",
+                    "7. Never use cmd+tab, cmd+space (Spotlight) or other global shortcuts;",
+                );
+            format!("{s}{MAC_NOTE}")
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        SYSTEM
+    }
+}
+
+/// Added to the system prompt on macOS.
+pub const MAC_NOTE: &str = r#"
+macOS:
+- Write shortcuts the Windows way: "ctrl+<key>" is pressed as Command+<key> (ctrl+s saves, ctrl+n new document,
+  ctrl+a select all, ctrl+t new tab, ctrl+l address bar, ctrl+w close window, ctrl+q quit). "macctrl+<key>" is the
+  real Control key; "alt" is Option. home/end, ctrl+left/right and ctrl+backspace are translated for text editing.
+- The menu bar of the frontmost app (File, Edit, View, ...) is not part of the SCREEN; use {"do":"menu"} with its names
+  (the first entry is the app's own menu, named after the app).
+- App names: TextEdit is the text editor, Finder the file manager, System Settings the settings, Safari the default browser.
+- Text fields are role edit; multi-line text views and web pages are role document.
+"#;
+
 /// Static, cache-friendly system prompt. Never interpolate per-request data here.
 pub const SYSTEM: &str = r#"You are the planner inside bungeejump, a desktop agent that operates Windows apps for the user.
 You receive the user's INTENT, optional PROGRESS from earlier rounds, and a SCREEN digest: a text snapshot
@@ -255,7 +289,7 @@ impl OpenAiPlanner {
     }
 
     fn body(&self, req: &PlanRequest) -> Value {
-        let mut system = SYSTEM.to_string();
+        let mut system = system_prompt().to_string();
         let user: Value = match &req.image {
             Some(png) => {
                 system.push_str(VISION_NOTE);
@@ -433,7 +467,7 @@ impl AnthropicPlanner {
     }
 
     fn body(&self, req: &PlanRequest) -> Value {
-        let mut system = vec![json!({"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}})];
+        let mut system = vec![json!({"type": "text", "text": system_prompt(), "cache_control": {"type": "ephemeral"}})];
         let content = match &req.image {
             Some(png) => {
                 system.push(json!({"type": "text", "text": VISION_NOTE.trim_start()}));
@@ -578,6 +612,22 @@ pub fn load_dotenv() {
                 return;
             }
             dir = d.parent();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mac_prompt_anchors_exist() {
+        // system_prompt() on macOS rewrites these phrases; keep them in SYSTEM.
+        assert!(super::SYSTEM.contains("operates Windows apps for the user"));
+        assert!(super::SYSTEM.contains("7. Never use the Windows key, alt+tab or other global shortcuts;"));
+        if cfg!(target_os = "macos") {
+            assert!(super::system_prompt().contains("operates macOS apps"));
+            assert!(!super::system_prompt().contains("Windows key"));
+        } else {
+            assert_eq!(super::system_prompt(), super::SYSTEM);
         }
     }
 }

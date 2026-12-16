@@ -302,6 +302,23 @@ fn check_memory(model: &Path) -> Result<()> {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        // Physical memory (hw.memsize) is the limit that matters on a Mac: it compresses and swaps
+        // rather than refusing to commit, so only refuse when the model cannot fit at all.
+        extern "C" {
+            fn sysctlbyname(name: *const std::ffi::c_char, old: *mut std::ffi::c_void, oldlen: *mut usize, new: *const std::ffi::c_void, newlen: usize) -> i32;
+        }
+        let mut mem: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let ok = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), &mut mem as *mut u64 as *mut _, &mut len, std::ptr::null(), 0) } == 0;
+        let size = std::fs::metadata(model).map(|f| f.len()).unwrap_or(0);
+        let need = size + 1_200 * 1024 * 1024;
+        if ok && mem > 0 && mem < need {
+            let gb = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+            return Err(anyhow!("this Mac has {:.1} GB of memory; the speech model needs about {:.1} GB: use a smaller model (ggml-base.en.bin)", gb(mem), gb(need)));
+        }
+    }
     let _ = model;
     Ok(())
 }
@@ -733,13 +750,24 @@ pub fn condition(audio: &[f32]) -> Vec<f32> {
     out
 }
 
-/// True when built with GPU (CUDA) speech recognition.
-pub const GPU_BUILD: bool = cfg!(feature = "cuda");
+/// True when built with GPU speech recognition: CUDA on Windows, Metal on Apple silicon Macs.
+pub const GPU_BUILD: bool = cfg!(feature = "cuda") || cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
 fn model_dirs(repo: &Path) -> Vec<PathBuf> {
     let mut v = vec![repo.join("models")];
     if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("models"))) {
         v.push(d);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Inside an app bundle (Contents/MacOS/bungeejump): Contents/Resources/models, then the
+        // user's ~/Library/Application Support/bungeejump/models.
+        if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().and_then(|p| p.parent()).map(|c| c.join("Resources").join("models"))) {
+            v.push(d);
+        }
+        if let Ok(h) = std::env::var("HOME") {
+            v.push(PathBuf::from(h).join("Library").join("Application Support").join("bungeejump").join("models"));
+        }
     }
     v
 }

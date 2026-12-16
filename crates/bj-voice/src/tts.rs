@@ -1,4 +1,4 @@
-//! Spoken replies (Windows SAPI) on their own thread. The microphone is muted while speaking so
+//! Spoken replies (Windows SAPI, macOS `say`) on their own thread. The microphone is muted while speaking so
 //! bungeejump does not hear itself.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +56,33 @@ fn speak_loop(rx: Receiver<String>, mute: Arc<AtomicBool>) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn speak_loop(rx: Receiver<String>, mute: Arc<AtomicBool>) {
+    // The system voice through `say` (the one chosen in System Settings → Accessibility → Spoken
+    // Content), a little faster than its default, like the Windows voice.
+    for text in rx {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        mute.store(true, Ordering::SeqCst);
+        let r = std::process::Command::new("/usr/bin/say")
+            .args(["-r", "205", "--"])
+            .arg(&text)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if r.is_err() {
+            eprintln!("[voice] text-to-speech is not available");
+        }
+        // Let the room echo die down before listening again.
+        std::thread::sleep(Duration::from_millis(250));
+        mute.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn speak_loop(rx: Receiver<String>, _mute: Arc<AtomicBool>) {
     for _ in rx {}
 }

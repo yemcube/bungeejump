@@ -68,7 +68,7 @@ pub struct Trace {
 impl Trace {
     pub fn new() -> Self {
         let dir = std::env::var("BJ_TRACE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("bungeejump").join("traces")
+            bj_platform::data_dir().join("traces")
         });
         let _ = std::fs::create_dir_all(&dir);
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -159,7 +159,9 @@ pub enum OpenRoute {
 /// Names the platform launches without the app index (system apps and aliases).
 const BUILTIN_APPS: &[&str] = &["notepad", "calculator", "calc", "paint", "mspaint", "file explorer", "explorer", "files", "settings",
     "edge", "microsoft edge", "browser", "character map", "charmap", "vs code", "vscode", "visual studio code", "code", "terminal",
-    "windows terminal", "word", "excel", "outlook", "teams", "task manager", "control panel", "command prompt", "powershell"];
+    "windows terminal", "word", "excel", "outlook", "teams", "task manager", "control panel", "command prompt", "powershell",
+    // macOS names the backend maps itself
+    "textedit", "finder", "safari", "system settings", "system preferences", "activity monitor", "preview", "notes", "mail", "messages"];
 
 /// What "open `name`" should do.
 pub fn route_open(p: &mut dyn Platform, name: &str) -> OpenRoute {
@@ -201,7 +203,7 @@ pub struct Audit {
 impl Audit {
     pub fn open() -> Audit {
         let dir = std::env::var("BJ_AUDIT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("bungeejump")
+            bj_platform::data_dir()
         });
         let _ = std::fs::create_dir_all(&dir);
         let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("audit.jsonl")).ok();
@@ -260,10 +262,14 @@ pub struct Executor<'a> {
     want_look: bool,
 }
 
-const TERMINALS: &[&str] = &["windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "wsl.exe", "bash.exe"];
+/// Process names, lower case: Windows executables, then macOS app process names.
+const TERMINALS: &[&str] = &["windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "wsl.exe", "bash.exe",
+    "terminal", "iterm2", "iterm", "warp", "alacritty", "kitty", "wezterm", "wezterm-gui", "ghostty", "hyper", "tabby"];
 const MESSAGING: &[&str] = &[
     "msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "outlook.exe", "olk.exe", "thunderbird.exe",
     "ms-teams.exe", "teams.exe", "slack.exe", "discord.exe", "whatsapp.exe", "telegram.exe", "signal.exe",
+    "google chrome", "microsoft edge", "firefox", "brave browser", "opera", "safari", "arc", "vivaldi", "mail", "microsoft outlook",
+    "thunderbird", "messages", "microsoft teams", "slack", "discord", "whatsapp", "telegram", "signal",
 ];
 
 impl<'a> Executor<'a> {
@@ -424,8 +430,12 @@ impl<'a> Executor<'a> {
         }
         if let Op::Key(k) = &s.op {
             let k = k.to_lowercase().replace(' ', "");
+            // On macOS "ctrl" is pressed as Command, so ctrl+space is Spotlight there.
+            let mac_global = cfg!(target_os = "macos")
+                && ["ctrl+space", "cmd+space", "cmd+tab", "cmd+shift+tab", "ctrl+alt+esc", "cmd+alt+esc", "ctrl+shift+q", "cmd+shift+q",
+                    "macctrl+up", "macctrl+down", "ctrl+alt+q", "cmd+alt+q"].contains(&k.as_str());
             if k == "win" || k.starts_with("win+") || k.contains("+win") || k == "alt+tab" || k == "alt+shift+tab"
-                || k == "ctrl+esc" || k == "alt+esc" || k == "ctrl+alt+delete"
+                || k == "ctrl+esc" || k == "alt+esc" || k == "ctrl+alt+delete" || mac_global
             {
                 bail!("global key {k} is not allowed; use open_app to launch or switch apps");
             }
@@ -555,8 +565,10 @@ impl<'a> Executor<'a> {
             }
             Op::Key(k) => {
                 let k = k.to_lowercase().replace(' ', "");
-                if ["delete", "shift+delete", "alt+f4", "ctrl+w", "ctrl+shift+w"].contains(&k.as_str())
-                    && !matches!(proc.as_str(), "notepad.exe" | "mspaint.exe" | "calculatorapp.exe" | "charmap.exe")
+                // macOS: Command+Q quits, Command+Backspace moves Finder items to the Trash.
+                let mac_risky = cfg!(target_os = "macos") && ["ctrl+q", "cmd+q", "cmd+w", "cmd+backspace", "cmd+delete"].contains(&k.as_str());
+                if (["delete", "shift+delete", "alt+f4", "ctrl+w", "ctrl+shift+w"].contains(&k.as_str()) || mac_risky)
+                    && !matches!(proc.as_str(), "notepad.exe" | "mspaint.exe" | "calculatorapp.exe" | "charmap.exe" | "textedit" | "calculator")
                 {
                     return Ok(Some(format!("key {k} in \"{}\"", fg.title)));
                 }
@@ -1599,9 +1611,12 @@ fn is_canvas(w: &WindowInfo) -> bool {
     const PROCS: &[&str] = &["figma.exe", "mspaint.exe", "photoshop.exe", "illustrator.exe", "canva.exe", "miro.exe", "blender.exe",
         "krita.exe", "inkscape.exe", "gimp", "excalidraw", "affinity", "clipstudiopaint.exe", "obs64.exe", "resolve.exe", "freeform"];
     const TITLES: &[&str] = &["figma", "excalidraw", "miro", "canva", "tldraw", "google maps", "whiteboard", "draw.io", "diagrams.net", "photopea"];
+    // macOS process names (exact).
+    const MAC_PROCS: &[&str] = &["figma", "adobe photoshop", "adobe illustrator", "canva", "miro", "blender", "krita", "inkscape",
+        "gimp", "affinity designer", "affinity photo", "sketch", "pixelmator pro", "obs", "davinci resolve", "freeform", "paintbrush"];
     let p = w.process.to_lowercase();
     let t = w.title.to_lowercase();
-    PROCS.iter().any(|x| p.contains(x)) || TITLES.iter().any(|x| t.contains(x))
+    PROCS.iter().any(|x| p.contains(x)) || MAC_PROCS.contains(&p.as_str()) || TITLES.iter().any(|x| t.contains(x))
 }
 
 /// URLs, e-mail addresses and long token-like strings in `text` that do not appear in the intent.

@@ -39,7 +39,7 @@ pub struct Event {
 
 fn dir() -> PathBuf {
     std::env::var("BJ_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("bungeejump")
+        bj_platform::data_dir()
     })
 }
 

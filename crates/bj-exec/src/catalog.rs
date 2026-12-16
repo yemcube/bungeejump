@@ -1,5 +1,7 @@
 //! App catalog: what is installed on this PC and how to launch it.
 //!
+//! On macOS: the .app bundles in the Applications folders, Steam and Epic games.
+//!
 //! Sources: the Start menu (`Get-StartApps`), Steam libraries (appmanifest files), the Epic
 //! Games Launcher (manifest .item files) and GOG Galaxy (registry). Built once and cached in
 //! `%LOCALAPPDATA%\bungeejump\catalog.json`; a stale cache (over 12 h) is used as is and
@@ -37,7 +39,7 @@ const STALE: Duration = Duration::from_secs(12 * 3600);
 
 fn dir() -> PathBuf {
     std::env::var("BJ_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("bungeejump")
+        bj_platform::data_dir()
     })
 }
 
@@ -73,12 +75,29 @@ impl Catalog {
     /// Scan every source and rewrite the cache.
     pub fn refresh() -> Result<Catalog> {
         let mut entries = Vec::new();
+        #[cfg(not(target_os = "macos"))]
         let ps = powershell_scan().unwrap_or(Value::Null);
+        #[cfg(target_os = "macos")]
+        let ps = Value::Null;
         // Launcher games first: they win name clashes with their Start-menu shortcuts.
         if let Some(steam) = ps["steam"].as_str().filter(|s| !s.is_empty()) {
             entries.extend(steam_games(Path::new(steam)));
         }
+        #[cfg(not(target_os = "macos"))]
         entries.extend(epic_games(Path::new(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests")));
+        #[cfg(target_os = "macos")]
+        {
+            let support = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library").join("Application Support");
+            entries.extend(steam_games(&support.join("Steam")));
+            entries.extend(epic_games(&support.join("Epic").join("EpicGamesLauncher").join("Data").join("Manifests")));
+            for a in bj_platform::mac::apps::all() {
+                if skip_start_entry(&a.name) {
+                    continue;
+                }
+                let category = category_of(&a.name, &a.id);
+                entries.push(Entry { name: a.name, launch: a.id, source: "start".into(), category, last_played: 0 });
+            }
+        }
         for g in ps["gog"].as_array().into_iter().flatten() {
             let (Some(n), Some(exe)) = (g["n"].as_str(), g["exe"].as_str()) else { continue };
             entries.push(Entry { name: n.into(), launch: exe.into(), source: "gog".into(), category: "game".into(), last_played: 0 });
@@ -187,6 +206,7 @@ pub fn category_of(name: &str, id: &str) -> String {
 }
 
 /// Start-menu apps, GOG games (registry) and the Steam path, from one PowerShell call.
+#[cfg(not(target_os = "macos"))]
 fn powershell_scan() -> Result<Value> {
     const SCRIPT: &str = r#"
 $ErrorActionPreference='SilentlyContinue'
@@ -322,7 +342,23 @@ pub fn launch(e: &Entry) -> Result<()> {
         c.spawn().with_context(|| format!("launch {}", e.name))?;
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // LaunchServices opens .app bundles and launcher URIs (steam://, com.epicgames.launcher://).
+        use std::process::{Command, Stdio};
+        if !e.launch.contains("://") && !Path::new(&e.launch).exists() {
+            bail!("{} is not installed at {}", e.name, e.launch);
+        }
+        Command::new("/usr/bin/open")
+            .arg(&e.launch)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("launch {}", e.name))?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         bail!("launching {} is not supported on this OS yet", e.name)
     }

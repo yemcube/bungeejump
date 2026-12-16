@@ -253,6 +253,7 @@ struct App {
     _tray: Option<tray_icon::TrayIcon>,
     quitting: bool,
     hwnd: Option<isize>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     style_compact: Option<bool>,
     placed: bool,
     theme: Theme,
@@ -740,7 +741,7 @@ impl App {
             4 => l(Mood::Asking, "Send it to Ravi Kumar?", "say yes or no"),
             5 => l(Mood::Done, "Sent the email to Ravi", "2.4s · AI"),
             6 => l(Mood::Failed, "Book an Ola cab", "stopped: you moved the mouse"),
-            _ => l(Mood::Paused, "Paused", "click the character or press Ctrl+Alt+Space"),
+            _ => l(Mood::Paused, "Paused", if cfg!(target_os = "macos") { "click the character or press ⌃⌥Space" } else { "click the character or press Ctrl+Alt+Space" }),
         }
     }
 
@@ -821,7 +822,7 @@ impl App {
             return Line { mood: Mood::Problem, text: "Voice is off".into(), sub: short(e, 70) };
         }
         if paused {
-            return Line { mood: Mood::Paused, text: "Paused".into(), sub: "click the character or press Ctrl+Alt+Space".into() };
+            return Line { mood: Mood::Paused, text: "Paused".into(), sub: format!("click the character or press {}", onboard::hotkey_label()) };
         }
         if self.meter.dead.load(Ordering::Relaxed) {
             return Line { mood: Mood::Problem, text: "Microphone is silent".into(), sub: "muted, or held by another app".into() };
@@ -1503,7 +1504,7 @@ impl App {
             let gw = g.size().x;
             p.galley_with_override_text_color(Pos2::new(r.left() + 4.0 * h, r.center().y - g.size().y / 2.0), g, ui::mix(t.muted, t.ink, 0.55 + 0.45 * h));
             if h > 0.01 {
-                ui::glyph(&p, Pos2::new(r.left() + gw + 14.0 + 4.0 * h, r.center().y + 1.0), '\u{E72A}', 11.0, ui::alpha(t.teal_ink, h));
+                ui::glyph(&p, Pos2::new(r.left() + gw + 14.0 + 4.0 * h, r.center().y + 1.0), icon::FORWARD, 11.0, ui::alpha(t.teal_ink, h));
             }
             if resp.clicked() {
                 self.input = ex.to_string();
@@ -1771,6 +1772,13 @@ impl App {
                     ui::toggle(ui, &mut s.background, &t);
                 });
             });
+            #[cfg(target_os = "macos")]
+            {
+                ui.add_space(20.0);
+                ui::label_caps(ui, "Permissions", &t);
+                ui.add_space(6.0);
+                onboard::mac_permissions(ui, &t);
+            }
             ui.add_space(20.0);
             ui::label_caps(ui, "About", &t);
             ui.add_space(6.0);
@@ -1787,8 +1795,8 @@ impl App {
                     ui::kv(ui, "Speech model", &format!("{model} on the {}", if v.gpu { "GPU" } else { "CPU" }), &t);
                     ui::kv(ui, "Speech detector", if v.neural { "Silero (ignores noise and music)" } else { "loudness" }, &t);
                 }
-                ui::kv(ui, "Hotkey", "Ctrl+Alt+Space: listen now", &t);
-                ui::kv(ui, "Animations", if motion::reduced(ui.ctx()) { "reduced (Windows setting)" } else { "on" }, &t);
+                ui::kv(ui, "Hotkey", &format!("{}: listen now", onboard::hotkey_label()), &t);
+                ui::kv(ui, "Animations", if motion::reduced(ui.ctx()) { "reduced (system setting)" } else { "on" }, &t);
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ui::button(ui, "Forget what it learned", ui::Btn::Ghost, &t).clicked() {
@@ -1796,8 +1804,9 @@ impl App {
                         toast = Some(if m.clear().is_ok() { "Memory cleared" } else { "Could not clear memory" });
                     }
                     if ui::button(ui, "Open logs folder", ui::Btn::Ghost, &t).clicked() {
-                        let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("bungeejump");
-                        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                        let dir = bj_platform::data_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "explorer.exe" }).arg(dir).spawn();
                     }
                     if ui::button(ui, "Refresh microphones", ui::Btn::Ghost, &t).clicked() {
                         toast = Some("Microphones refreshed");
@@ -2099,6 +2108,10 @@ fn main() -> eframe::Result {
     let compact = std::env::args().any(|a| a == "--bar")
         || (!open_window_flag() && !first_run(&saved) && !saved.contains("\\\"compact\\\":false"));
     let vb = egui::ViewportBuilder::default().with_title("bungeejump").with_icon(Arc::new(icon)).with_transparent(true);
+    // macOS: no system shadow. The bar is a transparent window around a drawn capsule, and a
+    // window shadow would outline (and ghost) the invisible rectangle; Windows clips it instead.
+    #[cfg(target_os = "macos")]
+    let vb = vb.with_has_shadow(false);
     let vb = if compact {
         vb.with_inner_size(Vec2::new(PILL_MIN + 2.0 * MARGIN, PILL_H + 2.0 * MARGIN)).with_decorations(false).with_resizable(false).with_always_on_top().with_taskbar(false)
     } else {

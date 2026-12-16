@@ -1,6 +1,6 @@
 //! OS-neutral platform layer (review E9). Every backend implements [`Platform`] with the same
 //! eight neutral operations: snapshot, subscribe, resolve, perform, inject, capture, ocr, capabilities.
-//! M2 implements snapshot, resolve, perform and inject on Windows; the others land in later milestones.
+//! Backends: Windows (UI Automation + SendInput, `win`) and macOS (Accessibility + CGEvent, `mac`).
 
 use anyhow::Result;
 use std::time::Duration;
@@ -13,7 +13,78 @@ pub mod win;
 #[cfg(target_os = "macos")]
 pub mod mac;
 
-/// Tag placed in `dwExtraInfo` of every injected input event, so the kill switch and the
+/// The kill switch (Esc), takeover detection and run arming, for whichever OS this is.
+/// On other systems every function is a no-op.
+pub mod kill {
+    #[cfg(target_os = "macos")]
+    pub use crate::mac::kill::*;
+    #[cfg(windows)]
+    pub use crate::win::kill::*;
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    mod none {
+        pub fn install() {}
+        pub fn requested() -> bool {
+            false
+        }
+        pub fn arm() {}
+        pub fn disarm() {}
+        pub fn request() {}
+        pub fn set_takeover(_on: bool) {}
+        pub fn hold(_on: bool) {}
+        pub fn reason() -> &'static str {
+            ""
+        }
+        pub fn armed() -> bool {
+            false
+        }
+        pub fn note_injected() {}
+        pub fn stats() -> Option<(u64, u64)> {
+            None
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub use none::*;
+}
+
+/// The platform backend for this OS.
+pub fn native() -> Result<Box<dyn Platform>> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(win::WinPlatform::new()?))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(mac::MacPlatform::new()?))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        anyhow::bail!("this build has no backend for this OS yet")
+    }
+}
+
+/// Where bungeejump keeps its data (caches, logs, memory, usage): `%LOCALAPPDATA%\bungeejump` on
+/// Windows, `~/Library/Application Support/bungeejump` on macOS.
+pub fn data_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    if let Ok(d) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(d).join("bungeejump");
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(h) = std::env::var("HOME") {
+        return PathBuf::from(h).join("Library").join("Application Support").join("bungeejump");
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if let Ok(h) = std::env::var("HOME") {
+        return PathBuf::from(h).join(".local").join("share").join("bungeejump");
+    }
+    PathBuf::from(".").join("bungeejump")
+}
+
+/// The OS name the planner is told about ("Windows" or "macOS").
+pub const OS_NAME: &str = if cfg!(target_os = "macos") { "macOS" } else { "Windows" };
+
+/// Tag placed in `dwExtraInfo` (Windows) or `kCGEventSourceUserData` (macOS) of every injected input event, so the kill switch and the
 /// self-protection layer can tell our input from the user's (review C4, C8).
 pub const INJECT_TAG: usize = 0x424A_4A55;
 
@@ -34,7 +105,8 @@ impl Rect {
     }
 }
 
-/// Synthetic pointer input at screen coordinates (physical pixels), for canvases and other UIs
+/// Synthetic pointer input at screen coordinates (Windows: physical pixels; macOS: global display
+/// points), for canvases and other UIs
 /// without accessible elements.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pointer {
@@ -51,7 +123,7 @@ pub enum Pointer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub name: String,
-    /// Launch id (Windows: AppUserModelID or a path).
+    /// Launch id (Windows: AppUserModelID or a path; macOS: the .app bundle path).
     pub id: String,
 }
 
@@ -59,9 +131,9 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub struct Shot {
     pub png: Vec<u8>,
-    /// The window's rectangle on screen (physical pixels).
+    /// The window's rectangle on screen (physical pixels; display points on macOS).
     pub rect: Rect,
-    /// Screenshot pixels per screen pixel (<= 1: shots are scaled down to a maximum edge).
+    /// Screenshot pixels per screen pixel (per point on macOS, where a Retina shot may be up to 2).
     pub scale: f32,
     pub width: u32,
     pub height: u32,

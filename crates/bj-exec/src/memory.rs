@@ -42,7 +42,7 @@ impl Memory {
             return Memory { path: None, records: vec![] };
         }
         let dir = std::env::var("BJ_MEMORY_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("bungeejump")
+            bj_platform::data_dir()
         });
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("memory.jsonl");

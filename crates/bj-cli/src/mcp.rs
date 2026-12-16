@@ -64,7 +64,27 @@ fn confirm_dialog() -> bj_exec::ConfirmFn {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn confirm_dialog() -> bj_exec::ConfirmFn {
+    Box::new(|reason: &str| {
+        // A modal dialog from System Events, so it shows in front of every app; "No" is the default
+        // and the answer is "no" if the dialog cannot be shown or times out.
+        let text = format!("An AI agent connected to bungeejump wants to:\n\n{reason}\n\nAllow this step?");
+        // AppleScript string: escape backslashes and quotes; line breaks become `return`.
+        let quoted = text.replace('\r', "").replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\" & return & \"");
+        let script = format!(
+            "tell application \"System Events\" to display dialog \"{quoted}\" with title \"bungeejump: confirm\" buttons {{\"No\", \"Yes\"}} default button \"No\" cancel button \"No\" with icon caution giving up after 120"
+        );
+        std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("button returned:Yes"))
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn confirm_dialog() -> bj_exec::ConfirmFn {
     Box::new(|_| false)
 }

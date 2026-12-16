@@ -167,47 +167,27 @@ impl Shared {
 }
 
 pub fn stop_current() {
-    #[cfg(windows)]
-    bj_platform::win::kill::request();
+    bj_platform::kill::request();
 }
 
 pub fn set_takeover(on: bool) {
-    #[cfg(windows)]
-    bj_platform::win::kill::set_takeover(on);
+    bj_platform::kill::set_takeover(on);
 }
 
 fn hold_takeover(on: bool) {
-    #[cfg(windows)]
-    bj_platform::win::kill::hold(on);
+    bj_platform::kill::hold(on);
 }
 
 fn kill_reason() -> &'static str {
-    #[cfg(windows)]
-    {
-        bj_platform::win::kill::reason()
-    }
-    #[cfg(not(windows))]
-    ""
+    bj_platform::kill::reason()
 }
 
 fn task_running() -> bool {
-    #[cfg(windows)]
-    {
-        bj_platform::win::kill::armed()
-    }
-    #[cfg(not(windows))]
-    false
+    bj_platform::kill::armed()
 }
 
 fn platform() -> anyhow::Result<Box<dyn Platform>> {
-    #[cfg(windows)]
-    {
-        Ok(Box::new(bj_platform::win::WinPlatform::new()?))
-    }
-    #[cfg(not(windows))]
-    {
-        anyhow::bail!("this OS has no backend yet")
-    }
+    bj_platform::native()
 }
 
 /// The window the request is about: the foreground one, unless that is bungeejump itself, in
@@ -499,11 +479,39 @@ pub fn beep() {
     std::thread::spawn(|| unsafe {
         let _ = windows::Win32::System::Diagnostics::Debug::Beep(1046, 50);
     });
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(|| {
+        let _ = std::process::Command::new("/usr/bin/afplay")
+            .args(["-v", "0.35", "/System/Library/Sounds/Tink.aiff"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
 }
 
-/// Global hotkey Ctrl+Alt+Space: resume listening if paused, otherwise "listen now" (the next
+/// One press of the global hotkey: resume listening if paused, otherwise "listen now" (the next
 /// sentence is taken as a command even without the wake word); pressed again while listening
 /// for a command, it pauses.
+fn on_hotkey(shared: &Shared, last: &mut Instant) {
+    let again = last.elapsed() < Duration::from_secs(8);
+    *last = Instant::now();
+    if shared.paused.swap(false, Ordering::SeqCst) {
+        beep();
+        shared.send(Event::Info("Listening".into()));
+    } else if again {
+        shared.paused.store(true, Ordering::SeqCst);
+        shared.wake_now.store(false, Ordering::SeqCst);
+        *last = Instant::now() - Duration::from_secs(60);
+        shared.send(Event::Info("Paused".into()));
+    } else {
+        beep();
+        shared.wake_now.store(true, Ordering::SeqCst);
+        shared.send(Event::Heard { text: "(hotkey)".into(), kind: HeardKind::Wake });
+    }
+}
+
+/// Global hotkey: Ctrl+Alt+Space on Windows, Control+Option+Space on macOS (see [`on_hotkey`]).
 pub fn spawn_hotkey(shared: Arc<Shared>) {
     #[cfg(windows)]
     std::thread::Builder::new()
@@ -521,22 +529,23 @@ pub fn spawn_hotkey(shared: Arc<Shared>) {
                 if msg.message != WM_HOTKEY {
                     continue;
                 }
-                let again = last.elapsed() < Duration::from_secs(8);
-                last = Instant::now();
-                if shared.paused.swap(false, Ordering::SeqCst) {
-                    beep();
-                    shared.send(Event::Info("Listening".into()));
-                } else if again {
-                    shared.paused.store(true, Ordering::SeqCst);
-                    shared.wake_now.store(false, Ordering::SeqCst);
-                    last = Instant::now() - Duration::from_secs(60);
-                    shared.send(Event::Info("Paused".into()));
-                } else {
-                    beep();
-                    shared.wake_now.store(true, Ordering::SeqCst);
-                    shared.send(Event::Heard { text: "(hotkey)".into(), kind: HeardKind::Wake });
-                }
+                on_hotkey(&shared, &mut last);
             }
         })
         .expect("spawn hotkey");
+    #[cfg(target_os = "macos")]
+    std::thread::Builder::new()
+        .name("bj-hotkey".into())
+        .spawn(move || {
+            // Delivered by the kill-switch event tap (it needs Accessibility; until then it retries).
+            let (tx, rx) = std::sync::mpsc::channel();
+            bj_platform::kill::on_hotkey(tx);
+            let mut last = Instant::now() - Duration::from_secs(60);
+            for () in rx {
+                on_hotkey(&shared, &mut last);
+            }
+        })
+        .expect("spawn hotkey");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = shared;
 }

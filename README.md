@@ -1,10 +1,10 @@
 # bungeejump
 
-Low-latency desktop control agent for Windows (macOS later). It reads the accessibility tree (no
+Low-latency desktop control agent for Windows and macOS. It reads the accessibility tree (no
 screenshots on the fast path), plans with a fast text model, and executes **action programs**: many steps per
 model call, each with an expectation the runtime verifies. Simple commands skip the model entirely.
 
-Status: **M0–M5 built, Windows only.** See `docs/ARCHITECTURE.md` and `docs/BUILD_PLAN.md`.
+Status: **M0–M5 built on Windows; macOS port written and type-checked, not yet run on a Mac** (see [macOS](#macos)). See `docs/ARCHITECTURE.md` and `docs/BUILD_PLAN.md`.
 Measurements: `bench/results/PHASE0_FINDINGS.md` and the `bench/results/BENCH_*.md` reports.
 
 ## Build
@@ -20,6 +20,64 @@ Needs Rust 1.100+, VS 2022 Build Tools (MSVC), CMake and libclang (wired up in `
 build also needs the CUDA 11.8 toolkit; `build.cmd` sets up the MSVC environment and Ninja, because VS Build Tools
 has no CUDA MSBuild integration. The GPU binaries load `cudart64_110.dll`, `cublas64_11.dll` and
 `cublasLt64_11.dll` at start-up (on PATH, or next to the exe as in the packaged zip).
+
+### macOS
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo build --release --no-default-features -p bj-gui -p bj-cli   # this Mac's architecture
+packaging/macos/bundle.sh                                          # universal dist/macos/bungeejump.app
+```
+
+Needs Rust 1.100+, the Xcode command line tools and CMake (whisper.cpp). Always build with
+`--no-default-features`: the default `cuda` feature is NVIDIA-only. Whisper uses the GPU through Metal on Apple
+silicon (the `metal` feature is switched on for macOS builds); Intel Macs decode on the CPU. Put the Whisper
+models in `~/Library/Application Support/bungeejump/models` (or `MODELS=1 packaging/macos/bundle.sh` copies
+`models/*.bin` into the app). `bundle.sh` signs ad hoc; set `SIGN_ID` to a Developer ID to sign for other Macs.
+
+Permissions (System Settings → Privacy & Security), asked for on first use; the onboarding and Settings show their
+state with a button to the right pane:
+
+| Permission | Why | Without it |
+|---|---|---|
+| Microphone | voice commands | type commands instead |
+| Accessibility | read apps' UI, press buttons, send keys and clicks, the Esc kill switch and the ⌃⌥Space hotkey | nothing works: bungeejump refuses to start a run |
+| Screen Recording | screenshots for the vision fallback (canvases, games) and other apps' window titles | text-only; untitled windows are listed by app name |
+| Automation (System Events) | MCP confirmation dialogs (`bj mcp`) | gated MCP steps are refused |
+
+For `bj` in a terminal, grant Accessibility to the terminal app. Permissions are tied to the app's signature:
+after re-signing (a new build with another identity), remove and re-add bungeejump in the list.
+
+How it maps:
+
+- Accessibility (`AXUIElement`) replaces UI Automation; roles are mapped to the same names (button, edit,
+  document, menuitem, listitem, …), so the planner, digest and program format are unchanged. Text areas and web
+  areas are `document`, so their text never goes to the model. Password fields are never read.
+- Keys and clicks are Quartz events (`CGEvent`), tagged so the kill switch can tell them from yours.
+  Coordinates are display points, not pixels. The planner keeps writing Windows shortcuts: `ctrl+<key>` is
+  pressed as Command (ctrl+s saves), `macctrl` is the real Control key, `alt` is Option, and text-navigation
+  keys are translated (home/end → ⌘←/⌘→, ctrl+backspace → ⌥⌫, ctrl+tab stays Control+Tab).
+- Kill switch, takeover and the hotkey come from one event tap: Esc stops a run, typing or clicking outside
+  bungeejump stops it when takeover is on, **Control+Option+Space** is "listen now".
+- The app menu bar is searched for `{"do":"menu"}` steps; Chromium browsers and Electron apps are asked to
+  build their accessibility tree (`AXEnhancedUserInterface`, `AXManualAccessibility`).
+- Apps launch through LaunchServices (`open -a`); "notepad", "explorer", "settings", "edge", "terminal"… map to
+  TextEdit, Finder, System Settings, Microsoft Edge, Terminal. Volume via `osascript`, speech via `say`,
+  screenshots via `screencapture`, long text pasted through `pbcopy` (your text clipboard is restored; if the
+  clipboard holds an image or files, the text is typed instead).
+- Data lives in `~/Library/Application Support/bungeejump` (the `%LOCALAPPDATA%\bungeejump` paths below).
+
+Not done on macOS yet: the on-screen highlight of the next target (Guide mode shows no outline), media
+play/pause keys, the Paper Field window uses the drawn Windows-style caption buttons (no traffic lights) and has
+no system shadow.
+
+Untested (written and type-checked on Windows for `aarch64-apple-darwin` and `x86_64-apple-darwin`, never run):
+everything that touches the OS. In particular: the accessibility walk and role mapping on real apps (Safari,
+Chrome, Finder, System Settings, Electron apps), menu-bar steps, `AXPress` timing with modal dialogs, typing
+through `CGEventKeyboardSetUnicodeString` in every app, the event tap (Esc, takeover, hotkey) and its
+re-enable after timeouts, window activation (`AXFrontmost`/`AXRaise`), maximize/restore, `screencapture`
+scaling on Retina displays, volume parsing, the TCC permission prompts, the app bundle and its signing, the
+iconset, fonts (SF / Kohinoor / SF Mono) and the drawn icons, Metal Whisper, the transparent bar without a shadow.
 
 ### AI provider
 
@@ -96,6 +154,7 @@ bj --show "..."                              # outline each element before actin
 | What | Where | Override |
 |---|---|---|
 | Planner key | `ANTHROPIC_API_KEY` or `.env` (gitignored) | `BJ_PLANNER_MODEL` for the model |
+| Data folder | `%LOCALAPPDATA%\bungeejump` (macOS: `~/Library/Application Support/bungeejump`) | |
 | Traces (JSONL, ms timestamps) | `%LOCALAPPDATA%\bungeejump\traces` | `BJ_TRACE_DIR` |
 | Audit log (append-only: every step, confirmation, outcome) | `%LOCALAPPDATA%\bungeejump\audit.jsonl` | `BJ_AUDIT_DIR` |
 | Run memory (programs, avoid-notes) | `%LOCALAPPDATA%\bungeejump\memory.jsonl` | `BJ_MEMORY_DIR`, `BJ_MEMORY=off` |
@@ -201,7 +260,7 @@ bj listen --cpu                # force CPU decoding
 
 | Crate | Role |
 |---|---|
-| `bj-platform` | OS-neutral `Platform` trait; Windows backend (UI Automation, SendInput, kill hook, Core Audio) |
+| `bj-platform` | OS-neutral `Platform` trait; Windows backend (UI Automation, SendInput, kill hook, Core Audio); macOS backend (Accessibility, CGEvent, event tap) |
 | `bj-world` | Screen Digest rendering, redaction, injection detection |
 | `bj-brain` | JSONL program format, prompt, streaming Anthropic and OpenAI-compatible clients, vision |
 | `bj-exec` | Executor: expectations, Safety Gate, audit, trace, memory, reflexes, plan/act/replan loop |
@@ -210,6 +269,6 @@ bj listen --cpu                # force CPU decoding
 | `bj-gui` | `bungeejump.exe`: always-on-top bar, full window, tray, hotkey |
 
 `bench/` holds the suite (`suite/`), injection set (`injection/`), kill-latency and snapshot-timing tests,
-`bench.py` (driven by `bj bench`), spikes and results.
+`bench.py` (driven by `bj bench`), spikes and results. `packaging/macos/` builds the macOS app bundle.
 
 License: Apache-2.0.

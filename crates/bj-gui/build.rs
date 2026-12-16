@@ -1,6 +1,9 @@
 // Embeds the app icon (drawn by src/icon_art.rs) and version info into bungeejump.exe, so Explorer,
 // the taskbar, Alt+Tab and shortcuts show it. Uses rc.exe from the Windows SDK; without it the build
 // still works, just without the embedded icon.
+//
+// For macOS it writes the icon sizes of an .iconset (assets/macos/bungeejump.iconset), which
+// packaging/macos/bundle.sh turns into the app's .icns with iconutil.
 
 #[path = "src/icon_art.rs"]
 mod icon_art;
@@ -10,6 +13,10 @@ use std::path::{Path, PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=src/icon_art.rs");
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        mac_iconset();
+        return;
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -90,4 +97,31 @@ fn find_rc() -> Option<PathBuf> {
     let mut vers: Vec<PathBuf> = std::fs::read_dir(&kits).ok()?.flatten().map(|e| e.path()).filter(|p| p.join("x64").join("rc.exe").is_file()).collect();
     vers.sort();
     vers.pop().map(|p| p.join("x64").join("rc.exe"))
+}
+
+/// The PNGs of a macOS .iconset. The art sits on Apple's icon grid: the tile fills about 80 % of the
+/// canvas (824 of 1024), centred, with transparent margins for the system shadow.
+fn mac_iconset() {
+    let dir = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets").join("macos").join("bungeejump.iconset");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for (pt, scale) in [(16u32, 1u32), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2), (256, 1), (256, 2), (512, 1), (512, 2)] {
+        let size = pt * scale;
+        let name = if scale == 1 { format!("icon_{pt}x{pt}.png") } else { format!("icon_{pt}x{pt}@2x.png") };
+        let path = dir.join(name);
+        if path.exists() {
+            continue; // drawn once; delete the folder to redraw
+        }
+        let inner = ((size as f32) * 824.0 / 1024.0).round().max(1.0) as u32;
+        let art = icon_art::render(inner);
+        let mut canvas = vec![0u8; (size * size * 4) as usize];
+        let off = (size - inner) / 2;
+        for y in 0..inner {
+            let src = (y * inner * 4) as usize;
+            let dst = (((y + off) * size + off) * 4) as usize;
+            canvas[dst..dst + (inner * 4) as usize].copy_from_slice(&art[src..src + (inner * 4) as usize]);
+        }
+        let _ = std::fs::write(&path, icon_art::png(&canvas, size));
+    }
 }
