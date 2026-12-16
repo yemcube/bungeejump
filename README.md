@@ -219,6 +219,21 @@ frame. Tray menu: show, open, hide, pause, quit. **Ctrl+Alt+Space**: listen now;
 
 Usage is logged to `%LOCALAPPDATA%\bungeejump\usage.jsonl` (one line per AI call: tokens, cache, cost, time).
 
+Reliability on Windows:
+- **Speech runs in its own process** (`bungeejump.exe --voice-worker`, started by the app and closed with it). The
+  NVIDIA OpenGL driver grows by ~1.5 MB/s while people talk when CUDA runs in the same process as the window; split
+  up, the window stays at ~150 MB and the recognizer at ~1.8 GB, both flat. If the recognizer crashes it is
+  restarted (three crashes in five minutes and it gives up with a message). `BJ_VOICE_INPROC=1` keeps it in one
+  process.
+- **One copy per install**: starting it again brings the running one forward (`BJ_MULTI=1` allows more).
+- **Microphone unplugged**: it says so, waits, and picks the microphone up again when it comes back.
+- **It never acts on its own windows** (nor on `bj.exe`).
+- **Log**: `%LOCALAPPDATA%\bungeejump\logs\bungeejump.log` (kept under 5 MB, previous one in `bungeejump.old.log`):
+  start-up, errors and panics, memory every 10 minutes and after each task, and one line per sentence heard
+  (command or not, confidence, latency; never the words).
+- Test switches: `BJ_MIC_FILE=x.wav` replaces the microphone with a looping recording, `BJ_VOICE_CPU=1` runs
+  Whisper on the CPU, `BJ_TRACE_MEM=1` logs memory and egui caches every 10 s. Full checklist: `docs/TESTING.md`.
+
 ### Websites, drafting and canvas apps
 
 - Websites open directly, without the AI: "open Gmail in Chrome", "open Gmail and Chrome", "open a new tab and

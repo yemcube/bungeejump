@@ -31,7 +31,7 @@ if ($Cpu) {
 # 2. Stage.
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force (Join-Path $stage "models") | Out-Null
-Copy-Item "$bin\bungeejump.exe", "$bin\bj.exe", "README.md" $stage
+Copy-Item "$bin\bungeejump.exe", "$bin\bj.exe", "README.md", "docs\TESTING.md" $stage
 @"
 # Copy this file to .env and fill in ONE provider. Keep .env private.
 # Anthropic (default):
@@ -56,7 +56,7 @@ if (-not $Cpu) {
 }
 
 if (-not $NoModels) {
-    $models = if ($Cpu) { @("ggml-base.en.bin") } else { @("ggml-large-v3-turbo-q5_0.bin") }
+    $models = @(if ($Cpu) { "ggml-base.en.bin" } else { "ggml-large-v3-turbo-q5_0.bin" })
     $models += "ggml-silero-v5.1.2.bin"
     foreach ($m in $models) {
         $src = Join-Path "models" $m

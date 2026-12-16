@@ -663,6 +663,8 @@ impl App {
                     }
                 }
                 Event::Finished { id, outcome, ok, route, ms } => {
+                    // Memory after every task, so growth can be tied to a kind of task in the log.
+                    eprintln!("[task {id}] {} via {route:?} in {ms} ms; memory {:.0} MB", if ok { "done" } else { "failed" }, private_mb());
                     if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
                         it.state = if ok { ItemState::Done } else { ItemState::Failed };
                         it.route = route;
@@ -2018,6 +2020,24 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         let wait = self.mascot_due.map(|d| (d - now).max(0.0)).unwrap_or(0.5).min(0.5);
         ctx.request_repaint_after(Duration::from_secs_f64(wait));
+        {
+            // Memory in the log every 10 minutes (every 10 s with BJ_TRACE_MEM=1, plus egui internals).
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let sec = now as u64;
+            let detail = std::env::var_os("BJ_TRACE_MEM").is_some();
+            if !detail && sec >= LAST.load(Ordering::Relaxed) + 600 {
+                LAST.store(sec, Ordering::Relaxed);
+                eprintln!("[mem t={sec}s] {:.0} MB", private_mb());
+            }
+            if detail && sec >= LAST.load(Ordering::Relaxed) + 10 {
+                LAST.store(sec, Ordering::Relaxed);
+                let atlas = ctx.fonts(|f| (f.font_image_resolution(), f.font_atlas_fill_ratio(), f.num_galleys_in_cache()));
+                let tex = ctx.tex_manager().read().num_allocated();
+                let frames = ctx.cumulative_frame_nr();
+                let mem = ctx.memory(|m| format!("{:?}", m.data.len()));
+                eprintln!("[mem t={sec}] {:.0} MB atlas {atlas:?} textures {tex} frames {frames} data {mem} items {}", private_mb(), self.items.len());
+            }
+        }
         if std::env::var_os("BJ_TRACE_REPAINT").is_some() {
             // Diagnostics: frames per second and what asked for them.
             let n = ctx.cumulative_frame_nr();
@@ -2101,7 +2121,121 @@ fn first_run(saved_app_ron: &str) -> bool {
     std::env::args().any(|a| a == "--onboarding") || !saved_app_ron.contains("\\\"onboarded\\\":true")
 }
 
+/// This process's private (committed) memory in MB, for the log.
+fn private_mb() -> f64 {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut _, std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).is_ok() {
+            return c.PrivateUsage as f64 / 1048576.0;
+        }
+    }
+    0.0
+}
+
+/// Release builds have no console, so `eprintln!` output and panics would vanish: send them to
+/// `%LOCALAPPDATA%\bungeejump\logs\bungeejump.log` (kept under 5 MB, one older file kept), so a
+/// problem can be traced after the fact. Left alone when stderr already goes somewhere.
+fn start_log() {
+    let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from);
+    let Some(dir) = base.map(|b| b.join("bungeejump").join("logs")) else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("bungeejump.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 5 << 20).unwrap_or(false) {
+        let _ = std::fs::rename(&path, dir.join("bungeejump.old.log"));
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+    use std::io::Write;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = writeln!(f, "\n=== bungeejump {} started (unix {secs}), args {:?}", env!("CARGO_PKG_VERSION"), std::env::args().skip(1).collect::<Vec<_>>());
+    let log_path = path.clone();
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+            let thread = std::thread::current().name().unwrap_or("?").to_string();
+            let _ = writeln!(f, "PANIC in thread {thread}: {info}");
+        }
+        prev(info);
+    }));
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::io::IntoRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE};
+        let missing = GetStdHandle(STD_ERROR_HANDLE).map(|h| h.is_invalid() || h.0.is_null()).unwrap_or(true);
+        if missing {
+            let _ = SetStdHandle(STD_ERROR_HANDLE, HANDLE(f.into_raw_handle()));
+        }
+    }
+}
+
+/// One app per data folder: a second launch brings the running one forward and exits (two would
+/// both listen to the microphone and both act on every command). `BJ_MULTI=1` allows more.
+#[cfg(windows)]
+fn already_running() -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if std::env::var_os("BJ_MULTI").is_some() {
+        return false;
+    }
+    let root = repo_root().to_string_lossy().to_lowercase();
+    let mut h: u32 = 2166136261;
+    for b in root.bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    unsafe {
+        // Held (leaked) for the life of the process.
+        let Ok(_m) = CreateMutexW(None, false, &HSTRING::from(format!("Local\\bungeejump-gui-{h:08x}"))) else { return false };
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return false;
+        }
+        // Bring the running copy forward: the "bungeejump" window whose process is this same
+        // program (another install may be running too).
+        use windows::Win32::Foundation::{CloseHandle, HWND};
+        use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+        let me = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_lowercase());
+        let mut after: Option<HWND> = None;
+        while let Ok(w) = FindWindowExW(None, after, None, &HSTRING::from("bungeejump")) {
+            after = Some(w);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(w, Some(&mut pid));
+            let Ok(ph) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { continue };
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let path = QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).ok().map(|_| String::from_utf16_lossy(&buf[..len as usize]).to_lowercase());
+            let _ = CloseHandle(ph);
+            if path.is_some() && path == me {
+                let _ = ShowWindow(w, SW_SHOWNOACTIVATE);
+                let _ = SetForegroundWindow(w);
+                break;
+            }
+        }
+    }
+    eprintln!("bungeejump is already running (for this folder); showing it instead.");
+    true
+}
+#[cfg(not(windows))]
+fn already_running() -> bool {
+    false
+}
+
 fn main() -> eframe::Result {
+    // The speech recognizer runs in a child copy of this program (see bj_voice::worker); its
+    // messages go to the parent's log through the inherited stderr.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(bj_voice::worker::FLAG) {
+        bj_voice::worker::serve(&args[2..]);
+    }
+    start_log();
+    if already_running() {
+        return Ok(());
+    }
     let icon = egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 };
     // Read the saved layout early so the first frame already has the right shape.
     let saved = eframe::storage_dir("bungeejump").and_then(|d| std::fs::read_to_string(d.join("app.ron")).ok()).unwrap_or_default();

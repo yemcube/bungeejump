@@ -135,6 +135,9 @@ impl WinPlatform {
             || w.class == "CASCADIA_HOSTING_WINDOW_CLASS"
             || w.class == "ConsoleWindowClass"
             || w.process.eq_ignore_ascii_case("WindowsTerminal.exe")
+            // Never act on bungeejump itself (another instance, or the CLI's console).
+            || w.process.to_ascii_lowercase().starts_with("bungeejump")
+            || w.process.eq_ignore_ascii_case("bj.exe")
     }
 
     /// Candidate roots for live queries: foreground window, then other windows of its process.

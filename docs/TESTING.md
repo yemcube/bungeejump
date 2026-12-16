@@ -1,0 +1,104 @@
+# Testing bungeejump on Windows
+
+A checklist for a full pass over the desktop app. Tick each box; for anything that fails, note what you said or
+typed, what you expected and what happened, then send the log (see "Reporting a problem").
+
+## 0. Setup
+
+- [ ] Run `bungeejump.exe` from the test folder (it has `models\` and the CUDA DLLs next to it). Quit any other
+      copy of bungeejump first (tray icon → Quit), so you are testing this one.
+- [ ] Task Manager shows **two** `bungeejump.exe` processes: the window (~150 MB) and its speech recognizer
+      (~1.8 GB, the GPU model). That is expected: speech runs in its own process.
+- [ ] Only one copy runs at a time: start it a second time and the first one comes forward; no second pill appears.
+- [ ] First run opens the welcome (4 steps). To see it again later: `bungeejump.exe --onboarding`.
+
+## 1. Onboarding
+
+- [ ] Step 1 "Hi, I'm bungeejump.": the character is large, **Let's go** moves on; the field shrinks smoothly.
+- [ ] Step 2 "First, pick my brain.": pick **Claude**, paste a key, **Connect** → green check and "N models".
+- [ ] A wrong key shows "did not accept this key" (red), the character shakes; fixing the key and pressing **Check again** works.
+- [ ] **Ollama** with Ollama not running: "not running on this computer", within ~4 s, no freeze.
+- [ ] **More providers…** shows LM Studio, OpenRouter, Gemini, Groq, DeepSeek, custom.
+- [ ] **Get a key** opens the provider's page in your browser.
+- [ ] **Skip: simple commands still work** goes on without an AI.
+- [ ] Step 3 "Say something.": the level bars move with your voice; what you say appears; the microphone list and
+      **Always / After "Bungee"** work.
+- [ ] Step 4 "You're all set.": the example cards and Ctrl Alt Space keys show; **Start listening** turns into the pill.
+- [ ] **Back** works on every step; closing mid-way and restarting brings the welcome back until it is finished.
+
+## 2. The pill (top of the screen)
+
+- [ ] It sits top centre, always on top, never steals focus (keep typing in Notepad while it changes).
+- [ ] No box or shadow around it on a light and on a dark wallpaper.
+- [ ] Drag moves it; the position is kept after a restart. Double-click opens the full window.
+- [ ] While you speak: teal, your words appear live; then light teal (understanding), then the step it is doing.
+- [ ] Done: bounce and time. Failure: coral, shake, and a reason you can understand.
+- [ ] Click the character: it reacts. Paused (grey, flat): a click wakes it.
+- [ ] Tray icon: menu opens the window, pauses/resumes, quits.
+- [ ] Ctrl+Alt+Space: "listen now" (the next sentence counts even with the wake word on); pressed while
+      listening it pauses.
+
+## 3. Voice commands (say them, no keyboard)
+
+Simple (no AI, should feel instant):
+- [ ] "open Notepad", "open Calculator", "open Spotify" (or another installed app)
+- [ ] "switch to Chrome", "minimize this", "maximize this"
+- [ ] "set the volume to 30", "volume up", "mute"
+- [ ] "open Bluetooth settings"
+- [ ] "open Gmail in Chrome", "search Arijit Singh on YouTube", "go to amazon.in"
+- [ ] Hinglish: "Notepad kholo", "volume badhao"
+
+With the AI:
+- [ ] "in Notepad type hello world"
+- [ ] "draft an email to Ravi about Friday's meeting": text written, compose window open, **not sent**
+- [ ] "in Calculator compute 125 into 8"
+- [ ] "turn on dark mode" (Settings app)
+- [ ] "play some game": picks a game you have and says which
+
+Chatter must be ignored:
+- [ ] Talk normally ("I was telling my friend about the movie…"): nothing happens.
+- [ ] Wake word on (Settings): only "Bungee, …" sentences act.
+
+## 4. Stopping and safety
+
+- [ ] During a long task press **Esc**: it stops within a moment; the pill says why.
+- [ ] Say **"stop"** during a task: it stops.
+- [ ] Click **Stop** on the pill: it stops.
+- [ ] Settings → stop on takeover on: move the mouse or type during a task → it stops ("you took over").
+- [ ] Risky step (send, delete, pay, install): the pill turns black with **Yes / No**; "no" cancels; "yes" goes on.
+- [ ] Mumbled command: "Did you say …?" appears; answer by voice or click.
+- [ ] It never types into a terminal window, and never acts on its own window.
+
+## 5. Full window
+
+- [ ] Now / History / Usage / Settings tabs; the underline slides; pages slide in.
+- [ ] Type a command in the box on **Now** and press Enter.
+- [ ] **History** lists this session's requests with times; **Usage** shows today's cost and tokens.
+- [ ] Settings → **AI provider** shows "Using …"; switching provider/model takes effect on the next command
+      without restarting. **Replace / Remove** key work. "Use the .env settings instead" works.
+- [ ] Every setting applies at once and survives a restart (microphone, wake word, double-check, live captions,
+      end-of-sentence pause, small model, spoken replies, Do it / Guide me / Dry run, outline targets, background).
+- [ ] Minimize / maximize / close (close returns to the pill); drag the top strip; resize from edges.
+- [ ] Maximized on a second monitor (if you have one): nothing cut off.
+
+## 6. Robustness
+
+- [ ] Unplug the microphone while running: the pill says it went away and it waits; plug it back in and within a few
+      seconds it says "Microphone is back." and listens again. Picking another mic in Settings also works.
+- [ ] Crash recovery: in Task Manager end the big (~1.8 GB) `bungeejump.exe`. The pill says "Voice stopped
+      unexpectedly. Restarting it…" and listening resumes within ~10 s; the window never closes.
+- [ ] Quit from the tray: **both** `bungeejump.exe` processes are gone from Task Manager.
+- [ ] No internet: simple commands still work; AI commands fail with a clear message, no hang.
+- [ ] Leave it running for an hour+ with normal talking around: both processes stay roughly level in Task Manager
+      (window ~150 MB, speech ~1.8 GB); neither keeps climbing. The log also notes memory every 10 minutes and
+      after each task (`[mem …]`, `[task …] … memory N MB`).
+- [ ] CPU when quiet: a few % at most for each process. While people talk the window uses more (it animates
+      the words at your screen's refresh rate).
+- [ ] Sleep / wake the PC: it keeps listening afterwards.
+
+## Reporting a problem
+
+- Log: `%LOCALAPPDATA%\bungeejump\logs\bungeejump.log` (errors, crashes, memory, and one line per sentence it
+  heard: command or not, how sure, how fast; never the words themselves). The previous log is `bungeejump.old.log`.
+- Each run's steps: `%LOCALAPPDATA%\bungeejump\traces\` (newest file) and `audit.jsonl` next to it.
+- Note the time, what you said, and what the pill showed. Traces can contain window titles: look before sharing.

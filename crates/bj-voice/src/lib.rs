@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperVadContext, WhisperVadContextParams};
 
 pub mod tts;
+pub mod worker;
 
 pub const RATE: usize = 16_000;
 /// 32 ms: the frame size Silero VAD works in.
@@ -613,7 +614,8 @@ pub fn input_devices() -> Vec<String> {
 
 /// A live microphone feeding 16 kHz mono samples to `tx`. Keep the returned stream alive.
 /// `mute` drops input while set (while bungeejump itself is speaking).
-pub fn open_mic(name: Option<&str>, tx: Sender<Vec<f32>>, mute: Arc<AtomicBool>) -> Result<(cpal::Stream, String)> {
+/// `lost` is set when the device goes away (unplugged, disabled): reopen to recover.
+pub fn open_mic(name: Option<&str>, tx: Sender<Vec<f32>>, mute: Arc<AtomicBool>, lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String)> {
     let host = cpal::default_host();
     let dev = match name {
         Some(n) => {
@@ -633,6 +635,12 @@ pub fn open_mic(name: Option<&str>, tx: Sender<Vec<f32>>, mute: Arc<AtomicBool>)
     let glitches = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_report = Arc::new(Mutex::new(None::<Instant>));
     let err = move |e: cpal::Error| {
+        if e.kind() == cpal::ErrorKind::DeviceNotAvailable {
+            if !lost.swap(true, Ordering::SeqCst) {
+                eprintln!("[voice] the microphone went away: {e}");
+            }
+            return;
+        }
         let n = glitches.fetch_add(1, Ordering::Relaxed) + 1;
         let mut last = last_report.lock().unwrap();
         if last.map_or(true, |t| t.elapsed() > Duration::from_secs(30)) {
@@ -670,6 +678,33 @@ pub fn open_mic(name: Option<&str>, tx: Sender<Vec<f32>>, mute: Arc<AtomicBool>)
     };
     stream.play().context("start microphone")?;
     Ok((stream, label))
+}
+
+/// Test input (`BJ_MIC_FILE=clip.wav`): plays the clip in real time, then 2 s of silence, again
+/// and again, as if spoken into the microphone. For hands-free soak and latency tests.
+fn file_mic(path: &Path, tx: Sender<Vec<f32>>, mute: Arc<AtomicBool>) -> Result<String> {
+    let clip = read_wav(path)?;
+    let label = format!("file {}", path.display());
+    std::thread::Builder::new().name("bj-file-mic".into()).spawn(move || {
+        let silence = vec![0.0005f32; RATE * 2];
+        let mut next = Instant::now();
+        loop {
+            for part in [&clip[..], &silence[..]] {
+                for chunk in part.chunks(FRAME) {
+                    next += Duration::from_micros((chunk.len() as u64 * 1_000_000) / RATE as u64);
+                    if let Some(d) = next.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(d);
+                    }
+                    // Muted: the clip plays on, unheard (as with a real microphone).
+                    let frame = if mute.load(Ordering::Relaxed) { vec![0.0005; chunk.len()] } else { chunk.to_vec() };
+                    if tx.send(frame).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    })?;
+    Ok(label)
 }
 
 /// Linear resampler to 16 kHz with a simple box pre-filter.
@@ -829,6 +864,7 @@ pub struct Transcript {
     pub audio_ms: u32,
 }
 
+#[derive(Clone)]
 pub struct ListenOptions {
     pub model: PathBuf,
     pub vad_model: Option<PathBuf>,
@@ -846,7 +882,7 @@ pub struct ListenOptions {
 
 impl ListenOptions {
     pub fn new(model: PathBuf) -> ListenOptions {
-        ListenOptions { model, vad_model: None, mic: None, gpu: GPU_BUILD, vad: VadConfig::default(), mode: WakeMode::WakeWord, vocabulary: String::new(), verify_below: 0.80, live_captions: GPU_BUILD }
+        ListenOptions { model, vad_model: None, mic: None, gpu: GPU_BUILD && std::env::var_os("BJ_VOICE_CPU").is_none(), vad: VadConfig::default(), mode: WakeMode::WakeWord, vocabulary: String::new(), verify_below: 0.80, live_captions: GPU_BUILD }
     }
 }
 
@@ -885,6 +921,10 @@ pub fn recognize(tr: &mut Transcriber, audio: &[f32], verify_below: f32) -> Resu
 /// Runs microphone + segmenter + Whisper on background threads and delivers transcripts.
 pub struct Listener {
     pub rx: Receiver<Transcript>,
+    /// The microphone was unplugged or disabled: drop this listener and start a new one.
+    pub lost: Arc<AtomicBool>,
+    /// The voice process (see [`worker`]) stopped on its own: start a new listener.
+    pub crashed: Arc<AtomicBool>,
     pub mute: Arc<AtomicBool>,
     pub mic: String,
     /// Live microphone level in dBFS (f32 bits), for a meter.
@@ -901,7 +941,8 @@ pub struct Listener {
     pub thinking: Arc<AtomicBool>,
     /// Live caption of the sentence being spoken (a quick interim decode); empty between sentences.
     pub partial: Arc<std::sync::Mutex<String>>,
-    _stream: cpal::Stream,
+    _stream: Option<cpal::Stream>,
+    _worker: Option<worker::Worker>,
 }
 
 enum Job {
@@ -935,7 +976,14 @@ impl Listener {
         };
         let neural = vad.is_some();
         let (atx, arx) = std::sync::mpsc::channel::<Vec<f32>>();
-        let (stream, label) = open_mic(opts.mic.as_deref(), atx, mute.clone())?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let (stream, label) = match std::env::var("BJ_MIC_FILE") {
+            Ok(f) => (None, file_mic(Path::new(&f), atx, mute.clone())?),
+            Err(_) => {
+                let (s, l) = open_mic(opts.mic.as_deref(), atx, mute.clone(), lost.clone())?;
+                (Some(s), l)
+            }
+        };
         let (ttx, trx) = std::sync::mpsc::channel::<Transcript>();
         let (utx, urx) = std::sync::mpsc::channel::<Job>();
         let partial = Arc::new(std::sync::Mutex::new(String::new()));
@@ -1053,7 +1101,7 @@ impl Listener {
                 });
             }
         });
-        Ok(Listener { rx: trx, mute, mic: label, level, speech, dead, neural, model: model_name, gpu, thinking, partial, _stream: stream })
+        Ok(Listener { rx: trx, lost, crashed: Arc::new(AtomicBool::new(false)), mute, mic: label, level, speech, dead, neural, model: model_name, gpu, thinking, partial, _stream: stream, _worker: None })
     }
 }
 

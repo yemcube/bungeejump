@@ -373,17 +373,57 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
             lo.mode = cfg.wake;
             lo.verify_below = 0.75;
             lo.live_captions = cfg.live_captions && bj_voice::GPU_BUILD;
+            let mut follow_until: Option<Instant> = None;
+            // Set after the microphone went away: keep trying to get it back.
+            let mut reconnecting = false;
+            // On Windows speech recognition runs in a child process (see bj_voice::worker): the
+            // NVIDIA OpenGL driver leaks when CUDA shares its process, and a crash there must not
+            // take the window down. BJ_VOICE_INPROC=1 keeps it in this process.
+            let worker_exe = if cfg!(windows) && std::env::var_os("BJ_VOICE_INPROC").is_none() { std::env::current_exe().ok() } else { None };
+            let mut crashes: Vec<Instant> = vec![];
+            'mic: while !stop.load(Ordering::SeqCst) {
             // The cpal stream must stay on the thread that opened it.
-            let listener = match Listener::start(lo, shared.mute.clone()) {
+            let started = match &worker_exe {
+                Some(exe) => Listener::start_worker(exe, lo.clone(), shared.mute.clone()),
+                None => Listener::start(lo.clone(), shared.mute.clone()),
+            };
+            let listener = match started {
                 Ok(l) => l,
+                Err(e) if reconnecting => {
+                    let _ = e;
+                    std::thread::sleep(Duration::from_secs(3));
+                    continue 'mic;
+                }
                 Err(e) => {
                     shared.send(Event::VoiceError(format!("{e:#}")));
                     return;
                 }
             };
+            if std::mem::take(&mut reconnecting) {
+                shared.send(Event::Info("Microphone is back.".into()));
+            }
+            eprintln!("[voice] ready: {} on {}, {} ({})", listener.model, if listener.gpu { "GPU" } else { "CPU" }, if worker_exe.is_some() { "own process" } else { "in process" }, listener.mic);
             shared.send(Event::VoiceReady { mic: listener.mic.clone(), model: listener.model.clone(), gpu: listener.gpu, neural: listener.neural });
-            let mut follow_until: Option<Instant> = None;
             while !stop.load(Ordering::SeqCst) {
+                if listener.crashed.load(Ordering::SeqCst) {
+                    drop(listener);
+                    crashes.retain(|t| t.elapsed() < Duration::from_secs(300));
+                    crashes.push(Instant::now());
+                    if crashes.len() >= 3 {
+                        shared.send(Event::VoiceError("Speech recognition keeps stopping. See the log (Settings > About) and restart bungeejump.".into()));
+                        return;
+                    }
+                    shared.send(Event::Info("Voice stopped unexpectedly. Restarting it…".into()));
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue 'mic;
+                }
+                if listener.lost.load(Ordering::SeqCst) {
+                    shared.send(Event::Info("The microphone went away (unplugged?). Waiting for it to come back…".into()));
+                    reconnecting = true;
+                    drop(listener);
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue 'mic;
+                }
                 meter.level.store(listener.level.load(Ordering::Relaxed), Ordering::Relaxed);
                 // The window sleeps when nothing moves: wake it the moment one of these flips.
                 let flags = [(&meter.speech, &listener.speech), (&meter.thinking, &listener.thinking), (&meter.dead, &listener.dead)];
@@ -406,8 +446,17 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 let t = match listener.rx.recv_timeout(Duration::from_millis(40)) {
                     Ok(t) => t,
                     Err(RecvTimeoutError::Timeout) => continue,
+                    // A stopped voice process is handled at the top of the loop.
+                    Err(RecvTimeoutError::Disconnected) if listener.crashed.load(Ordering::SeqCst) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
+                // For the log: the kind of sentence and its timing, never the words.
+                let kind = match &t.heard {
+                    bj_voice::Heard::Command(_) => "command",
+                    bj_voice::Heard::WakeOnly => "wake word",
+                    bj_voice::Heard::Other(_) => "not for us",
+                };
+                eprintln!("[voice] sentence: {kind}, {} words, sure {:.2}, ready {} ms after speech", t.text.split_whitespace().count(), t.conf, t.latency.as_millis());
                 let s = simple(&t.text);
                 // 1. "stop" aborts a running task, even while paused.
                 if task_running() && (STOP.contains(&s.as_str()) || s.starts_with("stop ")) {
@@ -469,6 +518,8 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 let id = shared.id();
                 shared.send(Event::VoiceJob { id, intent: cmd.clone(), heard_ms: t.latency.as_millis() as u32 });
                 let _ = jobs.send(Job { id, intent: cmd, t_submit: Instant::now() - t.latency, verify });
+            }
+            break;
             }
         })
         .expect("spawn voice");
