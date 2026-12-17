@@ -606,12 +606,23 @@ impl App {
                     }
                 });
             });
+            if bj_platform::talk::supported() {
+                ui::divider(ui, &t);
+                crate::talk_key_row(ui, &t, &self.shared, &mut self.capturing, &mut s);
+            }
             ui::divider(ui, &t);
-            let mut mode: u8 = if s.wake { 1 } else { 0 };
-            ui::row(ui, "When should I listen?", "With “Bungee” first, I ignore everything else you say", &t, |ui| {
-                ui::segmented(ui, &mut mode, &["Always", "After “Bungee”"], &t);
+            let mut mode: u8 = if s.key_only && s.talk_key != 0 { 2 } else if s.wake { 1 } else { 0 };
+            let opts: &[&str] = if s.talk_key != 0 { &["Always", "After “Bungee”", "Only with the key"] } else { &["Always", "After “Bungee”"] };
+            let sub = match mode {
+                2 => "I only listen while you hold the talk key (or after a double-press)",
+                1 => "With “Bungee” first, I ignore everything else you say",
+                _ => "I act on anything that sounds like a command",
+            };
+            ui::row(ui, "When should I listen?", sub, &t, |ui| {
+                ui::segmented(ui, &mut mode, opts, &t);
             });
             s.wake = mode == 1;
+            s.key_only = mode == 2;
         });
         self.apply(s);
     }

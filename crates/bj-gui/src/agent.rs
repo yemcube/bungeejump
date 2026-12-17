@@ -75,6 +75,11 @@ pub enum Event {
     UsageChanged,
     /// The user said the last request went wrong ("that's wrong").
     Flagged { id: u64 },
+    /// What a request is doing ("Thinking…", "Using what I know: …").
+    Status { id: u64, text: String },
+    /// The stages of a longer request, and the one it is on.
+    Plan { id: u64, stages: Vec<String> },
+    At { id: u64, n: usize },
 }
 
 /// How requests are carried out (changeable in Settings).
@@ -163,6 +168,8 @@ pub struct Shared {
     pub last_done: Mutex<Option<(u64, String)>>,
     /// After "that's wrong": the next sentence says what went wrong (request id, until).
     pub note_for: Mutex<Option<(u64, Instant)>>,
+    /// Push-to-talk flag of the running listener (set while the talk key is held).
+    pub ptt: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl Shared {
@@ -339,6 +346,25 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                     background: cfg.background,
                     show_targets: cfg.show_targets,
                     on_step: Some(Arc::new(move |t: String| sh.send(Event::Step { id, text: t }))),
+                    on_event: Some({
+                        let sh = shared.clone();
+                        Arc::new(move |e: bj_exec::RunEvent| match e {
+                            bj_exec::RunEvent::Status(text) => sh.send(Event::Status { id, text }),
+                            bj_exec::RunEvent::Plan(stages) => {
+                                diary::write("plan", json!({ "id": id, "stages": stages }));
+                                sh.send(Event::Plan { id, stages })
+                            }
+                            bj_exec::RunEvent::At(n) => sh.send(Event::At { id, n }),
+                            bj_exec::RunEvent::Learned(f) => {
+                                diary::write("learned", json!({ "id": id, "fact": f }));
+                                sh.send(Event::Info(format!("Got it, I'll remember: {}", f.trim_start_matches("The user's ").trim_start_matches("The user "))));
+                            }
+                            bj_exec::RunEvent::Say(t) => {
+                                sh.say(&t);
+                                sh.send(Event::Info(t));
+                            }
+                        })
+                    }),
                     ..Default::default()
                 };
                 let target = target_window(p.as_mut());
@@ -506,6 +532,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
             }
             eprintln!("[voice] ready: {} on {}, {} ({})", listener.model, if listener.gpu { "GPU" } else { "CPU" }, if worker_exe.is_some() { "own process" } else { "in process" }, listener.mic);
             shared.send(Event::VoiceReady { mic: listener.mic.clone(), model: listener.model.clone(), gpu: listener.gpu, neural: listener.neural });
+            *shared.ptt.lock().unwrap() = Some(listener.hold.clone());
             while !stop.load(Ordering::SeqCst) {
                 if listener.crashed.load(Ordering::SeqCst) {
                     drop(listener);
@@ -603,6 +630,10 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 let pending_note = shared.note_for.lock().unwrap().take().filter(|(_, until)| Instant::now() < *until);
                 if let Some((id, _)) = pending_note {
                     diary::write("flag_note", json!({ "id": id, "note": t.text.trim() }));
+                    // Learn from it: the next similar request gets this note as a lesson.
+                    if let Some((_, intent)) = shared.last_done.lock().unwrap().clone().filter(|(d, _)| *d == id) {
+                        bj_exec::knowledge::Knowledge::open().add_lesson(&intent, t.text.trim());
+                    }
                     shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
                     shared.send(Event::Info("Noted. Thanks, that helps.".into()));
                     continue;
@@ -634,9 +665,6 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                         shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
                         if NO.contains(&s.as_str()) || s == "cancel" || s == "never mind" {
                             shared.send(Event::Info("Okay, left it there.".into()));
-                            continue;
-                        }
-                        if shared.busy.load(Ordering::SeqCst) {
                             continue;
                         }
                         beep();
@@ -673,8 +701,13 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 follow_until = None;
                 shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
                 if shared.busy.load(Ordering::SeqCst) {
-                    shared.send(Event::Info(format!("Busy, ignored: “{cmd}”")));
-                    continue;
+                    // Said on purpose (key held, or a clear command): do it next. Chatter heard in
+                    // hands-free mode while a task runs is dropped.
+                    let deliberate = (keyed && shared.talk.load(Ordering::SeqCst) != TALK_FREE) || matches!(t.heard, Heard::Command(_));
+                    if !deliberate {
+                        continue;
+                    }
+                    shared.send(Event::Info(format!("Next: “{cmd}”")));
                 }
                 let policy = shared.run.lock().unwrap().verify;
                 let verify = match (policy, &t.check) {
@@ -794,9 +827,17 @@ pub fn spawn_talk(shared: Arc<Shared>) {
                         *shared.talk_span.lock().unwrap() = Some(TalkSpan { down: now, up: None });
                         if !was_free {
                             shared.talk.store(TALK_HOLD, Ordering::SeqCst);
+                            // Keep the sentence open through pauses until the key is let go.
+                            if let Some(h) = shared.ptt.lock().unwrap().as_ref() {
+                                h.store(true, Ordering::SeqCst);
+                            }
                         }
                     }
                     TalkEvent::Up => {
+                        // Letting go ends the sentence now: no waiting for silence.
+                        if let Some(h) = shared.ptt.lock().unwrap().as_ref() {
+                            h.store(false, Ordering::SeqCst);
+                        }
                         let down = shared.talk_span.lock().unwrap().map(|s| s.down).unwrap_or(now);
                         let tap = now.duration_since(down) < TAP;
                         if tap {

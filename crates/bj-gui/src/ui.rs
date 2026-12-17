@@ -282,6 +282,28 @@ fn vector_glyph(p: &egui::Painter, c: Pos2, g: char, size: f32, color: Color32) 
     true
 }
 
+/// A microphone drawn with strokes (any OS); `off` adds a slash.
+pub fn mic(p: &egui::Painter, c: Pos2, size: f32, color: Color32, off: bool) {
+    let s = size * 0.5;
+    let w = (size * 0.1).max(1.2);
+    let st = Stroke::new(w, color);
+    let body = Rect::from_center_size(c + Vec2::new(0.0, -0.22 * s), Vec2::new(0.62 * s, 1.1 * s));
+    p.rect_stroke(body, CornerRadius::same((0.31 * s) as u8), st, egui::StrokeKind::Middle);
+    let n = 14;
+    let arc: Vec<Pos2> = (0..=n)
+        .map(|i| {
+            let a = std::f32::consts::PI * (i as f32 / n as f32);
+            c + Vec2::new(-(0.62 * s) * a.cos(), 0.05 * s + 0.5 * s * a.sin())
+        })
+        .collect();
+    p.add(egui::Shape::line(arc, st));
+    p.line_segment([c + Vec2::new(0.0, 0.55 * s), c + Vec2::new(0.0, 0.85 * s)], st);
+    p.line_segment([c + Vec2::new(-0.35 * s, 0.85 * s), c + Vec2::new(0.35 * s, 0.85 * s)], st);
+    if off {
+        p.line_segment([c + Vec2::new(-0.8 * s, -0.85 * s), c + Vec2::new(0.8 * s, 0.85 * s)], Stroke::new(w * 1.2, color));
+    }
+}
+
 /// Hover (0..1, springy) and press (0..1) state of a response, for lift and sink.
 pub fn hover_press(ctx: &egui::Context, id: egui::Id, resp: &Response) -> (f32, f32) {
     let h = motion::animate(ctx, id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, Feel::SNAPPY);

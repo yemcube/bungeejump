@@ -306,6 +306,21 @@ pub trait Platform {
     fn set_window_state(&mut self, _w: &WindowInfo, _state: &str) -> Result<()> {
         anyhow::bail!("not supported on this platform")
     }
+    /// Ask this exact window to close (as its own close button would; the app may ask to save).
+    fn close_window(&mut self, _w: &WindowInfo) -> Result<()> {
+        anyhow::bail!("not supported on this platform")
+    }
+    /// Move and size the window in its screen's work area: "left", "right", "top", "bottom",
+    /// "top-left", "top-right", "bottom-left", "bottom-right", "quarter" (nearest corner),
+    /// "left-third", "center-third", "right-third", "center", "maximize", "next-monitor".
+    fn place_window(&mut self, _w: &WindowInfo, _place: &str) -> Result<()> {
+        anyhow::bail!("not supported on this platform")
+    }
+    /// The app's windows, front to back.
+    fn app_windows(&mut self, app: &str) -> Result<Vec<WindowInfo>> {
+        let al = app.trim().to_lowercase();
+        Ok(self.windows()?.into_iter().filter(|w| w.process.to_lowercase().trim_end_matches(".exe") == al || w.title.to_lowercase() == al).collect())
+    }
     /// Master volume (0..1) and mute state of the default output device.
     fn volume(&mut self) -> Result<(f32, bool)> {
         anyhow::bail!("not supported on this platform")

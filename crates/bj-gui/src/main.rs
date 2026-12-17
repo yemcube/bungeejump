@@ -206,6 +206,11 @@ struct Item {
     created: Instant,
     /// Marked by the user as not working ("that's wrong", or in History).
     flagged: bool,
+    /// What it is doing now ("Thinking…"), until the next step starts.
+    status: String,
+    /// The stages of a longer request and the one it is on (1-based; 0 = planned, not started).
+    plan: Vec<String>,
+    at: usize,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -292,6 +297,9 @@ struct App {
     toast_gen: u64,
     /// Settings is waiting for the user to press the new talk key.
     capturing: bool,
+    /// What it knows about the user (Settings), loaded when the page opens.
+    know: Option<bj_exec::knowledge::Knowledge>,
+    know_input: String,
     /// `--demo`: a scripted run through every state (no microphone needed).
     demo: Option<(Instant, usize)>,
     win_w: f32,
@@ -433,6 +441,7 @@ impl App {
             follow: Mutex::new(None),
             last_done: Mutex::new(None),
             note_for: Mutex::new(None),
+            ptt: Mutex::new(None),
         });
         diary::set_enabled(settings.diary);
         diary::write("start", serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "talk_key": settings.talk_key, "key_only": settings.key_only, "wake_word": settings.wake }));
@@ -482,6 +491,8 @@ impl App {
             region: None,
             toast_gen: 0,
             capturing: false,
+            know: None,
+            know_input: String::new(),
             demo: std::env::args().any(|a| a == "--demo").then(|| (Instant::now(), usize::MAX)),
             win_w: PILL_MIN + 2.0 * MARGIN,
             center_x: None,
@@ -569,6 +580,9 @@ impl App {
             finished: None,
             created: Instant::now(),
             flagged: false,
+            status: String::new(),
+            plan: vec![],
+            at: 0,
         });
         self.items.truncate(200);
     }
@@ -708,6 +722,23 @@ impl App {
                 Event::Step { id, text } => {
                     if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
                         it.step = text;
+                        it.status.clear();
+                    }
+                }
+                Event::Status { id, text } => {
+                    if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                        it.status = text;
+                    }
+                }
+                Event::Plan { id, stages } => {
+                    if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                        it.plan = stages;
+                        it.at = 0;
+                    }
+                }
+                Event::At { id, n } => {
+                    if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                        it.at = n.min(it.plan.len().max(1));
                     }
                 }
                 Event::Finished { id, outcome, ok, route, ms } => {
@@ -858,8 +889,15 @@ impl App {
         }
         if busy {
             if let Some(it) = self.current() {
-                let step = if it.step.is_empty() { "starting…".to_string() } else { it.step.clone() };
-                return Line { mood: Mood::Working, text: it.intent.clone(), sub: step };
+                let now = if !it.status.is_empty() { it.status.clone() } else if it.step.is_empty() { "starting…".to_string() } else { it.step.clone() };
+                let sub = if it.plan.is_empty() {
+                    now
+                } else if it.at == 0 {
+                    format!("{} steps planned · {now}", it.plan.len())
+                } else {
+                    format!("step {} of {} · {}", it.at, it.plan.len(), it.plan[it.at - 1])
+                };
+                return Line { mood: Mood::Working, text: it.intent.clone(), sub };
             }
         }
         if self.meter.thinking.load(Ordering::Relaxed) && !paused {
@@ -974,6 +1012,8 @@ impl App {
         match m {
             Mood::Asking => &[Act::Yes, Act::No],
             Mood::Working => &[Act::Stop],
+            Mood::Idle | Mood::Done => &[Act::Pause],
+            Mood::Paused => &[Act::Resume],
             _ => &[],
         }
     }
@@ -985,6 +1025,7 @@ impl App {
                 self.ask = None;
             }
             Act::Stop => agent::stop_current(),
+            Act::Pause | Act::Resume => self.toggle_pause(),
         }
     }
 
@@ -1073,9 +1114,11 @@ impl App {
         let sub_font = ui::body(13.0);
         let main_w = ui.painter().layout_no_wrap(line.text.clone(), main_font.clone(), ink).size().x;
         let sub_w = if line.sub.is_empty() { 0.0 } else { 10.0 + ui.painter().layout_no_wrap(line.sub.clone(), sub_font.clone(), ink).size().x };
-        let acts = Self::actions(line.mood);
+        // Pause/resume is the microphone button here, not a text button.
+        let acts: Vec<Act> = Self::actions(line.mood).iter().copied().filter(|a| !matches!(a, Act::Pause | Act::Resume)).collect();
+        let acts = acts.as_slice();
         let acts_w: f32 = acts.iter().map(|a| ui::button_w(ui, a.label()) + 6.0).sum();
-        let chrome = 12.0 + 34.0 + 10.0 + 12.0 + 30.0;
+        let chrome = 12.0 + 34.0 + 10.0 + 12.0 + 30.0 + 30.0;
         let want = (chrome + main_w + sub_w + acts_w).clamp(PILL_MIN, PILL_MAX);
         let w = motion::animate_from(&ctx, kid("pill-w"), PILL_H, want, Feel { stiffness: 260.0, damping: 24.0 });
         self.fit_window(&ctx, w, want);
@@ -1128,8 +1171,23 @@ impl App {
             return;
         }
 
-        // Actions, right to left before the expand slot.
-        let mut x = pill.right() - 12.0 - 30.0;
+        // Microphone: always there; click to pause or resume listening.
+        let paused = self.shared.paused.load(Ordering::SeqCst);
+        let mc = Rect::from_center_size(Pos2::new(pill.right() - 54.0, pill.center().y), Vec2::splat(28.0));
+        let mcr = ui.interact(mc, kid("pill-mic"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let mcr = mcr.on_hover_text(if paused { "Resume listening" } else { "Pause listening" });
+        let (mh, mp) = ui::hover_press(&ctx, kid("pill-mic-hp"), &mcr);
+        if mh > 0.01 || paused {
+            p.circle_filled(mc.center(), 13.0 * (1.0 - 0.08 * mp), ui::alpha(ink, if paused { 0.10 } else { 0.08 * mh }));
+        }
+        let mic_col = if paused { ui::alpha(ink, 0.85) } else { ui::alpha(ink, 0.45 + 0.45 * mh) };
+        ui::mic(&p, mc.center(), 14.0, mic_col, paused);
+        if mcr.clicked() {
+            self.toggle_pause();
+        }
+
+        // Actions, right to left before the microphone and expand slots.
+        let mut x = pill.right() - 12.0 - 60.0;
         let mut chosen = None;
         for (i, a) in acts.iter().enumerate().rev() {
             let bw = ui::button_w(ui, a.label());
@@ -1568,8 +1626,46 @@ impl App {
         let ai = s.today.calls;
         p.text(c1.left_top() + Vec2::new(0.0, 124.0), egui::Align2::LEFT_TOP, if ai == 0 { "No AI used yet today".to_string() } else { format!("{ai} needed the AI · {} tokens", tokens(s.today.tokens())) }, ui::body(12.5), t.muted);
 
-        // Try saying: click one to put it in the command box.
+        // A longer request's steps, ticking off as it goes (in place of the examples).
         let c2 = col(2);
+        let planned = self.items.iter().find(|i| !i.plan.is_empty() && (i.state == ItemState::Working || i.finished.is_some_and(|f| f.elapsed() < Duration::from_secs(20))));
+        if let Some(it) = planned {
+            caps(c2, &format!("STEPS · {}", short(&it.intent, 30).to_uppercase()));
+            let time = ctx.input(|i| i.time);
+            for (k, stage) in it.plan.iter().enumerate() {
+                let y = c2.top() + 26.0 + k as f32 * 30.0;
+                if y + 26.0 > c2.bottom() {
+                    break;
+                }
+                let n = k + 1;
+                let done = it.state == ItemState::Done || n < it.at;
+                let current = it.state == ItemState::Working && n == it.at;
+                let failed = it.state == ItemState::Failed && n == it.at.max(1);
+                let slot = kid(("stage", it.id % 32, k));
+                let a = motion::animate(&ctx, slot.with("in"), 1.0, Feel::SMOOTH).clamp(0.0, 1.0);
+                let tick = motion::animate(&ctx, slot.with("tick"), if done { 1.0 } else { 0.0 }, Feel::BOUNCY);
+                let c = Pos2::new(c2.left() + 9.0, y + 11.0);
+                if current {
+                    let pulse = 1.0 + 0.18 * ((time * 5.0).sin() as f32);
+                    p.circle_filled(c, 8.0 * pulse, ui::alpha(t.amber, 0.22 * a));
+                    p.circle_filled(c, 4.5, ui::alpha(t.amber, a));
+                } else if failed {
+                    p.circle_filled(c, 8.0, ui::alpha(t.red_ink, a));
+                    ui::glyph(&p, c, icon::CLOSE, 8.0, ui::alpha(Color32::WHITE, a));
+                } else {
+                    p.circle_stroke(c, 7.5, Stroke::new(1.3, ui::alpha(ui::mix(t.line2, t.teal_ink, tick), a)));
+                    if tick > 0.01 {
+                        p.circle_filled(c, 8.0 * tick.min(1.15), ui::alpha(t.teal_ink, a));
+                        ui::glyph(&p, c, icon::CHECK, 9.0 * tick.min(1.0), ui::alpha(Color32::WHITE, a));
+                    }
+                }
+                let col = if current { t.ink } else if done { t.muted } else if failed { t.red_ink } else { t.faint };
+                let font = if current { ui::semi(14.0) } else { ui::body(14.0) };
+                let clip = p.with_clip_rect(c2);
+                clip.text(Pos2::new(c2.left() + 26.0, c.y), egui::Align2::LEFT_CENTER, short(stage, 38), font, ui::alpha(col, a));
+            }
+            ctx.request_repaint();
+        } else {
         caps(c2, "TRY SAYING");
         let examples = ["Open Gmail in Chrome", "Set the volume to 30", "Draft an email to Ravi", "Open Paint and draw a circle"];
         for (i, ex) in examples.iter().enumerate() {
@@ -1589,6 +1685,7 @@ impl App {
                 self.input = ex.to_string();
                 ctx.memory_mut(|m| m.request_focus(egui::Id::unique("cmd-edit")));
             }
+        }
         }
 
         // Command box.
@@ -1830,30 +1927,10 @@ impl App {
                     });
                 });
                 if bj_platform::talk::supported() {
-                    if let Some(vk) = self.shared.captured.lock().unwrap().take() {
-                        self.capturing = false;
-                        if vk != 0 {
-                            s.talk_key = vk;
-                            toast = Some("Talk key set");
-                        }
-                    }
                     ui::divider(ui, &t);
-                    let capturing = &mut self.capturing;
-                    ui::row(ui, "Talk key", "Hold it to talk · double-press for hands-free", &t, |ui| {
-                        let name = if s.talk_key == 0 { "Off".to_string() } else { bj_platform::talk::key_name(s.talk_key) };
-                        if ui::keycap(ui, &name, *capturing, &t).on_hover_text("Click, then press the key you want").clicked() {
-                            *capturing = !*capturing;
-                            if *capturing {
-                                bj_platform::talk::capture();
-                            } else {
-                                bj_platform::talk::cancel_capture();
-                            }
-                        }
-                        ui.add_space(6.0);
-                        if s.talk_key != 0 && !*capturing && ui::link(ui, "Turn off", &t).clicked() {
-                            s.talk_key = 0;
-                        }
-                    });
+                    if talk_key_row(ui, &t, &self.shared, &mut self.capturing, &mut s) {
+                        toast = Some("Talk key set");
+                    }
                     if s.talk_key != 0 {
                         ui::divider(ui, &t);
                         ui::row(ui, "Only listen with the key", "Ignore speech unless the talk key is held or hands-free is on", &t, |ui| {
@@ -1884,6 +1961,57 @@ impl App {
                 ui::divider(ui, &t);
                 ui::row(ui, "Spoken replies", "Read questions and errors aloud", &t, |ui| {
                     ui::toggle(ui, &mut s.speak, &t);
+                });
+            });
+            ui.add_space(20.0);
+            ui::label_caps(ui, "What I know about you", &t);
+            ui.add_space(6.0);
+            if fresh || self.know.is_none() {
+                self.know = Some(bj_exec::knowledge::Knowledge::open());
+            }
+            ui::sheet(ui, &t, |ui| {
+                let Some(k) = self.know.as_mut() else { return };
+                let facts: Vec<String> = k.facts().map(|e| e.text.clone()).collect();
+                if facts.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Nothing yet. Say “remember my brand is …”, or add it below. I also learn from what you tell me while I work.").size(13.0).color(t.muted));
+                    ui.add_space(6.0);
+                }
+                let mut gone = None;
+                for (i, f) in facts.iter().enumerate() {
+                    if i > 0 {
+                        ui::divider(ui, &t);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(38.0);
+                        ui.label(egui::RichText::new(f.trim_start_matches("The user's ").trim_start_matches("The user ")).font(ui::body(14.0)).color(t.ink));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui::link(ui, "Forget", &t).clicked() {
+                                gone = Some(f.clone());
+                            }
+                        });
+                    });
+                }
+                if let Some(f) = gone {
+                    k.remove(&f);
+                }
+                ui::divider(ui, &t);
+                ui.add_space(6.0);
+                let resp = ui::text_field(ui, &mut self.know_input, "Add something, like “my brand is Acme”", false, "know-add", &t);
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.know_input.trim().is_empty() {
+                    let fact = bj_exec::knowledge::as_fact(self.know_input.trim());
+                    toast = Some(if k.add_fact(&fact) { "Got it" } else { "I won't keep that (it looks like a password or code)" });
+                    self.know_input.clear();
+                }
+                let lessons = k.entries.iter().filter(|e| e.kind == "lesson").count();
+                ui.add_space(4.0);
+                ui::row(ui, "Lessons from your corrections", &format!("{lessons} so far · say “that's wrong” when I make a mistake"), &t, |ui| {
+                    if lessons > 0 && ui::link(ui, "Clear", &t).clicked() {
+                        let texts: Vec<String> = k.entries.iter().filter(|e| e.kind == "lesson").map(|e| e.text.clone()).collect();
+                        for x in texts {
+                            k.remove(&x);
+                        }
+                    }
                 });
             });
             ui.add_space(20.0);
@@ -1997,6 +2125,8 @@ enum Act {
     Yes,
     No,
     Stop,
+    Pause,
+    Resume,
 }
 
 impl Act {
@@ -2005,8 +2135,42 @@ impl Act {
             Act::Yes => "Yes",
             Act::No => "No",
             Act::Stop => "Stop",
+            Act::Pause => "Pause listening",
+            Act::Resume => "Resume listening",
         }
     }
+}
+
+/// The talk key row (Settings and onboarding): a keycap to click and then press a key. Returns
+/// true when a new key was just set.
+fn talk_key_row(ui: &mut egui::Ui, t: &Theme, shared: &agent::Shared, capturing: &mut bool, s: &mut Settings) -> bool {
+    let mut set = false;
+    if let Some(vk) = shared.captured.lock().unwrap().take() {
+        *capturing = false;
+        if vk != 0 {
+            s.talk_key = vk;
+            set = true;
+        }
+    }
+    if *capturing {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+    ui::row(ui, "Talk key", "Hold it and talk, let go to send · double-press for hands-free", t, |ui| {
+        let name = if *capturing { "Press a key…".to_string() } else if s.talk_key == 0 { "Off".to_string() } else { bj_platform::talk::key_name(s.talk_key) };
+        if ui::keycap(ui, &name, *capturing, t).on_hover_text("Click, then press the key you want (Esc cancels)").clicked() {
+            *capturing = !*capturing;
+            if *capturing {
+                bj_platform::talk::capture();
+            } else {
+                bj_platform::talk::cancel_capture();
+            }
+        }
+        ui.add_space(6.0);
+        if s.talk_key != 0 && !*capturing && ui::link(ui, "Turn off", t).clicked() {
+            s.talk_key = 0;
+        }
+    });
+    set
 }
 
 /// `--page history|usage|settings`: open the window on that page (for screenshots and links).
@@ -2108,6 +2272,11 @@ impl eframe::App for App {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump(ctx);
+        // `--run "command"`: do it once at start, as if typed.
+        if let Some(cmd) = RUN_ARG.lock().unwrap().take() {
+            self.input = cmd;
+            self.submit_typed();
+        }
         self.demo_tick();
         self.sample_level();
         // Closing the full window goes back to the bar; Quit (tray menu) really exits.
@@ -2263,6 +2432,16 @@ fn small_icon_px() -> u32 {
 }
 
 /// `bungeejump --window` starts with the full window instead of the bar.
+/// `--run <command words…>`: a command to carry out once the app starts.
+static RUN_ARG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn run_arg() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let i = args.iter().position(|a| a == "--run")?;
+    let cmd = args[i + 1..].iter().take_while(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
+    (!cmd.trim().is_empty()).then_some(cmd)
+}
+
 fn open_window_flag() -> bool {
     std::env::args().skip(1).any(|a| a == "--window" || a == "-w")
 }
@@ -2377,6 +2556,7 @@ fn already_running() -> bool {
 }
 
 fn main() -> eframe::Result {
+    *RUN_ARG.lock().unwrap() = run_arg();
     // The speech recognizer runs in a child copy of this program (see bj_voice::worker); its
     // messages go to the parent's log through the inherited stderr.
     let args: Vec<String> = std::env::args().collect();

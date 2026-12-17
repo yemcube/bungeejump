@@ -127,11 +127,14 @@ pub fn serve(args: &[String]) -> ! {
     // Commands from the app; when the app goes away (pipe closed), so do we.
     {
         let mute = mute.clone();
+        let hold = listener.hold.clone();
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines() {
                 match line.as_deref() {
                     Ok("M1") => mute.store(true, Ordering::SeqCst),
                     Ok("M0") => mute.store(false, Ordering::SeqCst),
+                    Ok("H1") => hold.store(true, Ordering::SeqCst),
+                    Ok("H0") => hold.store(false, Ordering::SeqCst),
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -298,12 +301,13 @@ impl Listener {
                 }
             })?;
         }
-        // Forward mute changes.
+        // Forward mute and push-to-talk changes.
+        let hold = Arc::new(AtomicBool::new(false));
         {
-            let (mute, stop) = (mute.clone(), stop.clone());
+            let (mute, hold, stop) = (mute.clone(), hold.clone(), stop.clone());
             let mut stdin: ChildStdin = stdin;
             std::thread::Builder::new().name("bj-voice-mute".into()).spawn(move || {
-                let mut sent = None;
+                let (mut sent, mut sent_hold) = (None, false);
                 while !stop.load(Ordering::SeqCst) {
                     let m = mute.load(Ordering::SeqCst);
                     if sent != Some(m) {
@@ -312,7 +316,14 @@ impl Listener {
                         }
                         sent = Some(m);
                     }
-                    std::thread::sleep(Duration::from_millis(30));
+                    let h = hold.load(Ordering::SeqCst);
+                    if h != sent_hold {
+                        if stdin.write_all(if h { b"H1\n" } else { b"H0\n" }).and_then(|_| stdin.flush()).is_err() {
+                            break;
+                        }
+                        sent_hold = h;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             })?;
         }
@@ -330,6 +341,7 @@ impl Listener {
             gpu,
             thinking,
             partial,
+            hold,
             _stream: None,
             _worker: Some(worker),
         })

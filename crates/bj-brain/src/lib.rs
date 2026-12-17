@@ -74,6 +74,10 @@ Step verbs (the "do" field):
                                                            brave; default browser if omitted). Use it for any website
                                                            instead of typing into an address bar.
 - {"do":"look"}                                           attach a screenshot to the next SCREEN (then end with replan)
+- {"do":"close_window"}                                   close the SCREEN's window (the window shown, not others of the app)
+- {"do":"place","where":"left"}                           move/size the SCREEN's window: left, right, top, bottom (halves),
+                                                           top-left, top-right, bottom-left, bottom-right, quarter, left-third,
+                                                           center-third, right-third, center, maximize, next-monitor
 - {"do":"wait","ms":300}
 Optional on any step: "then":{...} an expectation the runtime waits for before the next step, one of
   {"appears":{"role":"window","name_re":"Save"}}, {"gone":T}, {"value":{"target":T,"re":"..."}}, {"title_re":"..."}
@@ -83,6 +87,16 @@ Targets T: either an id string from the SCREEN ("e12"), or a selector object
 {"role":"button","name":"Save"} / {"aid":"SendButton"} for elements that are not on the SCREEN yet
 (for example inside a dialog that an earlier step opens). Use ids whenever the element is listed.
 Ids are only valid for the SCREEN in this message.
+
+Optional lines (no "do"):
+- {"plan":["Open YouTube","Search for the channel","Open the channel page","Press Subscribe"]}
+                                                           a task with 3 or more stages: send this first (2-6 stages, a few
+                                                           words each, the user's language), then {"at":1} before the steps of
+                                                           stage 1, {"at":2} before stage 2, and so on. With a PLAN given, do not
+                                                           send it again (unless it must change): continue with {"at":N}.
+- {"remember":"The user's brand is Acme"}               a lasting fact the user told you (their name, brand, company, people
+                                                           and their roles, usual apps, preferences). One short sentence about
+                                                           the user. Never secrets, passwords, codes or what is on the SCREEN.
 
 Final line, exactly one of:
 - {"done":CHECK} or {"done":{}}                          the program completes the intent; CHECK is an expectation
@@ -130,6 +144,13 @@ Rules:
     (URL-encoded), which opens a draft. When a draft is already open on the SCREEN, fill its fields (To, Subject,
     message body) instead of opening another; only if they are not on the SCREEN, open the filled draft URL.
     Only press Send when the INTENT says "send".
+19. ABOUT THE USER lists what the user told you before: use it to fill in names, brands, places and preferences
+    ("my brand" -> the brand listed there) instead of asking. If it does not have what you need, ask.
+    LESSONS are the user's corrections of earlier attempts: follow them.
+20. To close a window use close_window, and to move or resize one use place; never press the title-bar buttons
+    of a window that is not the SCREEN's. "Close it" means the SCREEN's window.
+21. Multi-stage web tasks: go straight to the page with open_url when you can (YouTube search
+    https://www.youtube.com/results?search_query=..., a channel https://www.youtube.com/@name), then act on it.
 18. Canvas apps (Figma, Paint, whiteboards, games, maps, design tools) draw their content without elements:
     use the screenshot, their keyboard shortcuts (Figma: R rectangle, O ellipse, L line, T text, V move,
     shift+2 zoom to selection) and the pointer steps; in Figma first click_at an empty spot of the canvas so
@@ -141,7 +162,7 @@ Rules:
     room; if the drawing area is too small, zoom (ctrl+plus) or say so. When the result is visible, done.
 "#;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PlanRequest {
     pub intent: String,
     pub progress: Vec<String>,
@@ -152,6 +173,13 @@ pub struct PlanRequest {
     pub think: bool,
     /// Screenshot of the target window (PNG, base64) when its accessibility tree is too thin to act on.
     pub image: Option<String>,
+    /// What the user told bungeejump about themselves (local knowledge), relevant ones first.
+    pub facts: Vec<String>,
+    /// The user's corrections of earlier attempts at similar requests.
+    pub lessons: Vec<String>,
+    /// The stages the planner sent in an earlier round, and the one it reached (1-based).
+    pub plan: Vec<String>,
+    pub at: usize,
 }
 
 impl PlanRequest {
@@ -162,6 +190,28 @@ impl PlanRequest {
             for p in &self.progress {
                 s.push_str("- ");
                 s.push_str(p);
+                s.push('\n');
+            }
+        }
+        if !self.plan.is_empty() {
+            s.push_str("PLAN (yours, from an earlier round):\n");
+            for (k, st) in self.plan.iter().enumerate() {
+                s.push_str(&format!("{}. {}{}\n", k + 1, st, if k + 1 == self.at { "  <- you were here" } else { "" }));
+            }
+        }
+        if !self.facts.is_empty() {
+            s.push_str("ABOUT THE USER:\n");
+            for f in &self.facts {
+                s.push_str("- ");
+                s.push_str(f);
+                s.push('\n');
+            }
+        }
+        if !self.lessons.is_empty() {
+            s.push_str("LESSONS:\n");
+            for f in &self.lessons {
+                s.push_str("- ");
+                s.push_str(f);
                 s.push('\n');
             }
         }

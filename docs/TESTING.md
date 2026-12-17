@@ -28,6 +28,8 @@ typed, what you expected and what happened, then send the log (see "Reporting a 
 
 ## 2. The pill (top of the screen)
 
+- [ ] The microphone icon on the pill pauses listening (it shows a slash); click again to resume. The full
+      window has "Pause listening" / "Resume listening" buttons too.
 - [ ] It sits top centre, always on top, never steals focus (keep typing in Notepad while it changes).
 - [ ] No box or shadow around it on a light and on a dark wallpaper.
 - [ ] Drag moves it; the position is kept after a restart. Double-click opens the full window.
@@ -66,10 +68,14 @@ Chatter must be ignored:
 
 - [ ] Hold Caps Lock, say "open Notepad", let go: it runs, no wake word needed. The pill says "Listening…"
       while you hold it. Caps Lock itself does not toggle (Shift+Caps Lock still does).
+- [ ] Hold it, say "open", pause a second, say "Notepad", let go: one command ("open Notepad"); a pause
+      while holding does not cut you off, and it starts the moment you let go (no waiting for silence).
+- [ ] Hold it and give a command while another task is still running: it says "Next: …" and runs it after.
 - [ ] Hold it while paused: still works for that sentence.
 - [ ] Double-press quickly: "Hands-free on". Every sentence is a command now; double-press again to stop.
 - [ ] Settings > Listening > Talk key: click the key cap, press Right Alt (or F8…): it changes right away.
       Esc while it says "Press a key…" cancels. "Turn off" disables it.
+- [ ] Onboarding step 2 ("Say something") has the talk key and "When should I listen?" > "Only with the key".
 - [ ] "Only listen with the key" on: normal talking and even "Bungee, …" are ignored unless you hold the key
       or hands-free is on.
 
@@ -81,6 +87,22 @@ Chatter must be ignored:
       the next step the ring flies over to the next target.
 - [ ] Windows "Animation effects" off (Settings > Accessibility > Visual effects): things only fade, nothing moves.
 - [ ] Screenshots (Win+Shift+S) do not show the glow.
+
+## 3d. Windows, longer tasks and memory
+
+- [ ] Open Chrome so the "Who's using Chrome?" profile window is in front, say "close it" (or "close Chrome"):
+      the small profile window closes, the main Chrome window stays.
+- [ ] "Move this window to a quarter of the screen", "snap left", "put Chrome in the top right corner",
+      "move it to the center", "move it to the other monitor" (with two screens): instant, no AI used.
+- [ ] "Quit Notepad" (on a test Notepad, not one with your notes): every Notepad window closes (asks to save).
+- [ ] Longer task: "subscribe to Veritasium on YouTube". The pill shows "step 1 of 3 · Open the channel…", and
+      the window's Now page shows the steps ticking off on the right. Before acting it shows "Thinking…",
+      "Using what I know: …" or "Checking it worked…" under the caption.
+- [ ] "Remember my brand is Acme" -> "Got it". Then "open my brand's Instagram": it uses Acme without
+      asking. "What do you know about me?" reads the list. "Forget my brand" removes it.
+- [ ] Settings > "What I know about you": the list, Forget, and a box to add facts (Enter to save).
+- [ ] After a mistake say "that's wrong", then what went wrong: next time a similar request uses that lesson
+      (Settings shows "Lessons from your corrections: 1").
 
 ## 4. Stopping and safety
 

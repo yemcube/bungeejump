@@ -20,6 +20,138 @@ pub enum Reflex {
     Window(&'static str),
     /// Open a web page (a known site, a domain or a search), optionally in a named browser.
     OpenUrl { url: String, browser: Option<String> },
+    /// Close the front window ("close it"), or the app's front window ("close Chrome");
+    /// `all`: every window of the app ("quit Chrome").
+    Close { app: Option<String>, all: bool },
+    /// Close the current tab (ctrl+w in the front window).
+    CloseTab,
+    /// Move the front window (or the app's) to a part of the screen (see `Platform::place_window`).
+    Place { app: Option<String>, place: &'static str },
+    /// Keep a fact about the user ("remember my brand is Acme").
+    Remember(String),
+    /// Forget facts that match ("forget my brand").
+    Forget(String),
+    /// "What do you know about me?"
+    Recall,
+}
+
+/// The part of the screen a phrase names ("the top left corner", "left half", "a quarter of the screen").
+pub fn place_of(phrase: &str) -> Option<&'static str> {
+    let p = phrase.to_lowercase().replace('-', " ");
+    let p = p.trim().trim_start_matches("the ").trim_start_matches("a ").trim();
+    const VOCAB: &[&str] = &["left", "right", "top", "bottom", "upper", "lower", "half", "quarter", "corner", "third", "center", "centre",
+        "middle", "side", "part", "portion", "screen", "monitor", "display", "other", "next", "second", "full", "whole", "entire", "of",
+        "the", "my", "a", "one", "fullscreen", "maximum", "hand", "this", "that"];
+    if p.split_whitespace().any(|w| !VOCAB.contains(&w)) {
+        return None;
+    }
+    let has = |w: &str| p.split_whitespace().any(|x| x == w);
+    let any = |ws: &[&str]| ws.iter().any(|w| p.contains(w));
+    if any(&["other monitor", "next monitor", "other screen", "second screen", "next screen", "other display", "second monitor", "next display"]) {
+        return Some("next-monitor");
+    }
+    if any(&["full screen", "fullscreen", "whole screen", "entire screen", "maximum"]) || p == "full" {
+        return Some("maximize");
+    }
+    let left = has("left");
+    let right = has("right");
+    let top = has("top") || has("upper");
+    let bottom = has("bottom") || has("lower");
+    if has("third") {
+        return Some(if left { "left-third" } else if right { "right-third" } else { "center-third" });
+    }
+    Some(match (top, bottom, left, right) {
+        (true, _, true, _) => "top-left",
+        (true, _, _, true) => "top-right",
+        (_, true, true, _) => "bottom-left",
+        (_, true, _, true) => "bottom-right",
+        (_, _, true, _) => "left",
+        (_, _, _, true) => "right",
+        (true, ..) => "top",
+        (_, true, ..) => "bottom",
+        _ if has("quarter") || has("corner") => "quarter",
+        _ if has("center") || has("centre") || has("middle") => "center",
+        _ if has("half") => "left",
+        _ => return None,
+    })
+}
+
+fn window_words(app: &str) -> Option<String> {
+    let a = app.trim().trim_start_matches("the ").trim_end_matches(" window").trim_end_matches(" app").trim();
+    match a {
+        "" | "it" | "this" | "that" | "window" | "this window" | "that window" | "current window" | "the window" | "current" => None,
+        a => Some(a.to_string()),
+    }
+}
+
+/// Window, tab and memory commands: "close it", "close chrome", "move this to the left half",
+/// "put chrome in the top right corner", "remember my brand is Acme".
+fn windows_and_memory(s: &str) -> Option<Reflex> {
+    static W: OnceLock<[Regex; 9]> = OnceLock::new();
+    let [close_this, close_tab, close_app, place_to, place_bare, make_size, remember, forget, recall] = W.get_or_init(|| {
+        [
+            re(r"^(?:close|shut)(?:\s+(?:it|this|that|this window|that window|the window|the current window|current window|window))?$"),
+            re(r"^close\s+(?:this|the|that|current|the current)\s+tab$"),
+            re(r"^(close|shut|quit|exit)\s+(?:the\s+|all\s+(?:the\s+)?)?([a-z0-9][a-z0-9 .+&'-]{0,30}?)(?:\s+(windows?|app|application|completely))?$"),
+            re(r"^(?:move|put|snap|place|send|drag|throw)\s+(?:(.+?)\s+)?(?:to|on|into|in|at|onto|over to)\s+(.+?)(?:\s+(?:of|on)\s+(?:the|my)\s+(?:screen|monitor|display))?$"),
+            re(r"^(?:snap|move|put)\s+(?:(?:it|this|that|this window|the window)\s+)?((?:top|bottom|upper|lower)?\s*(?:left|right|top|bottom|up|down))$"),
+            re(r"^(?:make|resize)\s+(?:it|this|this window|the window|that)\s+(?:to\s+)?(?:a\s+|one\s+)?(quarter|half|third|full screen|fullscreen)(?:\s+(?:of|the)\s+(?:the\s+)?(?:screen|size|monitor))*$"),
+            re(r"^(?:remember|note|keep in mind|don't forget|do not forget)\s+(?:that\s+)?(.+)$"),
+            re(r"^forget\s+(?:that\s+|about\s+)?(.+)$"),
+            re(r"^what do you (?:know|remember)(?: about me)?$|^what have you learned(?: about me)?$"),
+        ]
+    });
+    if recall.is_match(s) {
+        return Some(Reflex::Recall);
+    }
+    if let Some(c) = remember.captures(s) {
+        let fact = c[1].trim();
+        // "remember to call mom" is a reminder, not a fact about the user.
+        if fact.starts_with("to ") || fact.split_whitespace().count() < 3 {
+            return None;
+        }
+        return Some(Reflex::Remember(fact.to_string()));
+    }
+    if let Some(c) = forget.captures(s) {
+        return Some(Reflex::Forget(c[1].trim().to_string()));
+    }
+    if close_this.is_match(s) {
+        return Some(Reflex::Close { app: None, all: false });
+    }
+    if close_tab.is_match(s) {
+        return Some(Reflex::CloseTab);
+    }
+    if let Some(c) = close_app.captures(s) {
+        let app = c[2].trim();
+        let bad = ["tab", "tabs", "file", "folder", "document", "door", "deal", "everything", "all", "it all", "account", "popup", "dialog", "menu", "chat"];
+        if app.split_whitespace().count() <= 3 && !app.split_whitespace().any(|w| bad.contains(&w)) {
+            let all = matches!(&c[1], "quit" | "exit") || c.get(3).is_some_and(|m| m.as_str() == "windows" || m.as_str() == "completely") || s.contains(" all ");
+            return Some(Reflex::Close { app: window_words(app), all });
+        }
+    }
+    if let Some(c) = make_size.captures(s) {
+        let place = match &c[1] {
+            "quarter" => "quarter",
+            "half" => "left",
+            "third" => "center-third",
+            _ => "maximize",
+        };
+        return Some(Reflex::Place { app: None, place });
+    }
+    if let Some(c) = place_bare.captures(s) {
+        let w = c[1].replace("up", "top").replace("down", "bottom");
+        return place_of(&w).map(|place| Reflex::Place { app: None, place });
+    }
+    if let Some(c) = place_to.captures(s) {
+        let place = place_of(&c[2])?;
+        let app = c.get(1).and_then(|m| window_words(m.as_str()));
+        // "move the file to the left folder": only window words or a short app name.
+        if app.as_ref().is_some_and(|a| a.split_whitespace().count() > 3) {
+            return None;
+        }
+        return Some(Reflex::Place { app, place });
+    }
+    None
 }
 
 /// Websites by the names people say. Installed apps win over these ("open WhatsApp" opens the app).
@@ -254,6 +386,18 @@ fn compound(s: &str) -> bool {
 }
 
 pub fn parse(intent: &str) -> Option<Reflex> {
+    match parse_lower(intent) {
+        // Keep the user's capitals in a remembered fact ("Acme", not "acme").
+        Some(Reflex::Remember(f)) => {
+            let orig = intent.trim().trim_end_matches(['.', '!', '?']);
+            let at = orig.to_lowercase().rfind(&f).filter(|i| orig.is_char_boundary(*i) && orig.len() >= i + f.len());
+            Some(Reflex::Remember(at.map(|i| orig[i..i + f.len()].to_string()).unwrap_or(f)))
+        }
+        r => r,
+    }
+}
+
+fn parse_lower(intent: &str) -> Option<Reflex> {
     let s = intent.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
     let s = s.trim_start_matches("please ").trim_end_matches(" please").trim().to_string();
     if s.is_empty() {
@@ -264,6 +408,9 @@ pub fn parse(intent: &str) -> Option<Reflex> {
     }
     if compound(&s) {
         return None;
+    }
+    if let Some(r) = windows_and_memory(&s) {
+        return Some(r);
     }
     // "go to amazon.in", "open youtube.com"
     if let Some(c) = re(r"^(?:open|go to|visit|browse to|navigate to|load)\s+(\S+)$").captures(&s) {
@@ -370,6 +517,26 @@ mod tests {
         assert_eq!(parse("next track"), Some(Reflex::Media("media_next")));
         assert_eq!(parse("pause the music"), Some(Reflex::Media("media_play_pause")));
         assert_eq!(parse("maximize this window"), Some(Reflex::Window("maximize")));
+        let close = |app: Option<&str>, all: bool| Some(Reflex::Close { app: app.map(String::from), all });
+        assert_eq!(parse("close it"), close(None, false));
+        assert_eq!(parse("Close this window."), close(None, false));
+        assert_eq!(parse("close the chrome window"), close(Some("chrome"), false));
+        assert_eq!(parse("quit spotify"), close(Some("spotify"), true));
+        assert_eq!(parse("close this tab"), Some(Reflex::CloseTab));
+        assert_eq!(parse("close the file"), None);
+        let place = |app: Option<&str>, p: &'static str| Some(Reflex::Place { app: app.map(String::from), place: p });
+        assert_eq!(parse("move this window to a quarter of the screen"), place(None, "quarter"));
+        assert_eq!(parse("move it to the top right corner"), place(None, "top-right"));
+        assert_eq!(parse("put chrome on the left half of the screen"), place(Some("chrome"), "left"));
+        assert_eq!(parse("move the window to the other monitor"), place(None, "next-monitor"));
+        assert_eq!(parse("snap left"), place(None, "left"));
+        assert_eq!(parse("make it a quarter of the screen"), place(None, "quarter"));
+        assert_eq!(parse("move notepad to the bottom left"), place(Some("notepad"), "bottom-left"));
+        assert_eq!(parse("remember that my brand is Acme"), Some(Reflex::Remember("my brand is Acme".into())));
+        assert_eq!(parse("remember to call mom"), None);
+        assert_eq!(parse("forget my brand"), Some(Reflex::Forget("my brand".into())));
+        assert_eq!(parse("what do you know about me?"), Some(Reflex::Recall));
+        assert_eq!(parse("move the file to the left folder"), None);
         // Not reflexes:
         assert_eq!(parse("Open Notepad, type hello and save it"), None);
         assert_eq!(parse("open the file report.docx"), None);

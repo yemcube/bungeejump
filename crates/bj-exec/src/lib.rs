@@ -6,6 +6,7 @@
 //! - all steps stream as they arrive (M3 holds write steps until the program is complete);
 //! - risk is a runtime keyword/context heuristic; the model can only raise it (review C3).
 
+pub mod knowledge;
 pub mod memory;
 pub mod reflex;
 pub mod usage;
@@ -37,6 +38,23 @@ pub enum Mode {
 /// Called with a short description of each step as it starts ("click “Send”").
 pub type StepFn = Arc<dyn Fn(String) + Send + Sync>;
 
+/// What a run is doing, for the window: phases, the planner's stage plan, what it learned.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunEvent {
+    /// "Thinking…", "Looking at the screen…", "Checking it worked…", "Using what I know: …".
+    Status(String),
+    /// The stages of a longer task ("Open YouTube", "Find the channel", "Subscribe").
+    Plan(Vec<String>),
+    /// Now working on this stage (1-based).
+    At(usize),
+    /// A fact about the user was kept.
+    Learned(String),
+    /// Something to tell the user ("I know 3 things about you: …").
+    Say(String),
+}
+
+pub type EventFn = Arc<dyn Fn(RunEvent) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Options {
     /// Auto-approve risky steps. Test harnesses only.
@@ -50,12 +68,13 @@ pub struct Options {
     /// Outline each target briefly on screen before acting on it.
     pub show_targets: bool,
     pub on_step: Option<StepFn>,
+    pub on_event: Option<EventFn>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         let max_calls = std::env::var("BJ_MAX_CALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
-        Self { yes: false, max_calls, max_time: Duration::from_secs(60), verbose: true, mode: Mode::Act, background: false, show_targets: false, on_step: None }
+        Self { yes: false, max_calls, max_time: Duration::from_secs(60), verbose: true, mode: Mode::Act, background: false, show_targets: false, on_step: None, on_event: None }
     }
 }
 
@@ -268,6 +287,11 @@ pub struct Executor<'a> {
     shot: Option<(bj_platform::Rect, f32)>,
     /// The planner asked to see the screen ({"do":"look"}): attach a screenshot next round.
     want_look: bool,
+    /// What the user told bungeejump about themselves, and lessons from their corrections.
+    pub knowledge: knowledge::Knowledge,
+    /// The planner's stages for this request, and the one it is on (1-based).
+    plan: Vec<String>,
+    at: usize,
 }
 
 /// Process names, lower case: Windows executables, then macOS app process names.
@@ -308,6 +332,9 @@ impl<'a> Executor<'a> {
             first_action_logged: false,
             shot: None,
             want_look: false,
+            knowledge: knowledge::Knowledge::open(),
+            plan: vec![],
+            at: 0,
             risky_re: Regex::new(r"(?i)\b(send|submit|delete|remove|erase|pay|payment|buy|purchase|order|checkout|confirm|post|publish|share|transfer|uninstall|install|download|sign out|log out|format|reply all|forward|discard|empty|allow|authorize|grant|approve|wire|donate)\b").unwrap(),
         }
     }
@@ -321,6 +348,12 @@ impl<'a> Executor<'a> {
     fn progress(&self, s: &str) {
         if let Some(f) = &self.opts.on_step {
             f(s.to_string());
+        }
+    }
+
+    fn emit(&self, e: RunEvent) {
+        if let Some(f) = &self.opts.on_event {
+            f(e);
         }
     }
 
@@ -371,6 +404,8 @@ impl<'a> Executor<'a> {
             Op::ScrollAt { x, y, down, .. } => format!("scroll {} at {x},{y}", if *down { "down" } else { "up" }),
             Op::OpenUrl { url, browser } => format!("open {}{}", url_host(url), browser.as_deref().map(|b| format!(" in {b}")).unwrap_or_default()),
             Op::Look => "look at the screen".into(),
+            Op::CloseWindow => "close the window".into(),
+            Op::Place(w) => format!("move the window to the {}", w.replace('-', " ")),
         }
     }
 
@@ -844,6 +879,22 @@ impl<'a> Executor<'a> {
                 self.want_look = true;
                 via = "look";
             }
+            Op::CloseWindow => {
+                let w = match self.observed.clone() {
+                    Some(w) => w,
+                    None => self.p.target_window()?,
+                };
+                self.p.close_window(&w)?;
+                via = "close";
+            }
+            Op::Place(place) => {
+                let w = match self.observed.clone() {
+                    Some(w) => w,
+                    None => self.p.target_window()?,
+                };
+                self.p.place_window(&w, place)?;
+                via = "place";
+            }
         }
         let act_ms = t0.elapsed().as_secs_f64() * 1000.0;
         // Time to first action = when the first input was performed, before any expectation wait.
@@ -1108,7 +1159,7 @@ impl<'a> Executor<'a> {
                 match item? {
                     Line::Step(s) => self.exec_step(&s)?,
                     Line::Final(f) => return Ok(Some(f)),
-                    Line::Narration(_) => {}
+                    Line::Narration(_) | Line::Plan(_) | Line::At(_) | Line::Remember(_) => {}
                 }
             }
         }
@@ -1194,6 +1245,76 @@ impl<'a> Executor<'a> {
                     first(self);
                     self.p.inject_keys(key)?;
                     Ok(format!("sent {key}"))
+                }
+                Reflex::Close { app, all } => {
+                    let wins = match app {
+                        None => vec![match target.clone() {
+                            Some(w) => w,
+                            None => self.p.target_window()?,
+                        }],
+                        Some(a) => {
+                            let v = self.p.app_windows(a)?;
+                            if v.is_empty() {
+                                bail!("no {a} window is open");
+                            }
+                            if *all { v } else { v.into_iter().take(1).collect() }
+                        }
+                    };
+                    first(self);
+                    for w in &wins {
+                        self.progress(&format!("close “{}”", short(&w.title, 40)));
+                        self.p.close_window(w)?;
+                    }
+                    Ok(format!("closed {}", wins.iter().map(|w| format!("\"{}\"", w.title)).collect::<Vec<_>>().join(", ")))
+                }
+                Reflex::CloseTab => {
+                    let w = match target.clone() {
+                        Some(w) => w,
+                        None => self.p.target_window()?,
+                    };
+                    self.p.activate(&w)?;
+                    first(self);
+                    self.p.inject_keys("ctrl+w")?;
+                    Ok(format!("closed a tab in \"{}\"", w.title))
+                }
+                Reflex::Place { app, place } => {
+                    let w = match app {
+                        Some(a) => self.p.app_windows(a)?.into_iter().next().ok_or_else(|| anyhow!("no {a} window is open"))?,
+                        None => match target.clone() {
+                            Some(w) => w,
+                            None => self.p.target_window()?,
+                        },
+                    };
+                    first(self);
+                    self.progress(&format!("move “{}” to the {}", short(&w.title, 40), place.replace('-', " ")));
+                    self.p.place_window(&w, place)?;
+                    Ok(format!("moved \"{}\" to {place}", w.title))
+                }
+                Reflex::Remember(what) => {
+                    let fact = knowledge::as_fact(what);
+                    if !self.knowledge.add_fact(&fact) {
+                        bail!("I won't keep that: it looks like a password or code");
+                    }
+                    self.emit(RunEvent::Learned(fact.clone()));
+                    Ok(format!("remembered: {fact}"))
+                }
+                Reflex::Forget(what) => {
+                    let n = self.knowledge.forget(what);
+                    if n == 0 {
+                        bail!("I didn't know anything about “{what}”");
+                    }
+                    self.emit(RunEvent::Say(format!("Forgot {n} thing{} about “{what}”.", if n == 1 { "" } else { "s" })));
+                    Ok(format!("forgot {n}"))
+                }
+                Reflex::Recall => {
+                    let f: Vec<String> = self.knowledge.facts().map(|e| e.text.clone()).collect();
+                    let msg = if f.is_empty() {
+                        "I don't know anything about you yet. Say “remember my brand is …” to teach me.".to_string()
+                    } else {
+                        format!("I know {} thing{}: {}", f.len(), if f.len() == 1 { "" } else { "s" }, f.join(". "))
+                    };
+                    self.emit(RunEvent::Say(msg.clone()));
+                    Ok(msg)
                 }
                 Reflex::Window(state) => {
                     let w = match target.clone() {
@@ -1363,7 +1484,34 @@ impl<'a> Executor<'a> {
             } else {
                 None
             };
-            let req = PlanRequest { intent: intent.to_string(), progress: progress.clone(), screen, memory, think, image };
+            let facts = self.knowledge.facts_for(intent);
+            let lessons = self.knowledge.lessons_for(intent);
+            if call == 0 {
+                let rel = self.knowledge.relevant(intent);
+                if !rel.is_empty() {
+                    self.emit(RunEvent::Status(format!("Using what I know: {}", short(&rel.join("; "), 90))));
+                } else if !lessons.is_empty() {
+                    self.emit(RunEvent::Status("Using what you told me last time".into()));
+                }
+                if !facts.is_empty() || !lessons.is_empty() {
+                    self.trace.ev("knowledge", json!({ "facts": facts.len(), "lessons": lessons.len() }));
+                }
+            }
+            self.emit(RunEvent::Status(
+                if image.is_some() { "Looking at the screen…" } else if think { "Taking a closer look…" } else if call == 0 { "Thinking…" } else { "Planning the next step…" }.into(),
+            ));
+            let req = PlanRequest {
+                intent: intent.to_string(),
+                progress: progress.clone(),
+                screen,
+                memory,
+                think,
+                image,
+                facts,
+                lessons,
+                plan: self.plan.clone(),
+                at: self.at,
+            };
             let (tx, rx) = mpsc::channel();
             let pl = planner.clone();
             let req2 = req.clone();
@@ -1433,6 +1581,24 @@ impl<'a> Executor<'a> {
                                     break;
                                 }
                                 Ok(Line::Narration(n)) => self.trace.ev("narration", json!({ "text": n })),
+                                Ok(Line::Plan(stages)) => {
+                                    self.trace.ev("plan", json!({ "stages": stages }));
+                                    self.plan = stages.clone();
+                                    self.at = 0;
+                                    self.emit(RunEvent::Plan(stages));
+                                }
+                                Ok(Line::At(n)) => {
+                                    if n != self.at {
+                                        self.at = n;
+                                        self.emit(RunEvent::At(n));
+                                    }
+                                }
+                                Ok(Line::Remember(fact)) => {
+                                    if self.knowledge.add_fact(&fact) {
+                                        self.trace.ev("remembered", json!({}));
+                                        self.emit(RunEvent::Learned(fact));
+                                    }
+                                }
                                 Err(e) => {
                                     progress.push(format!("INVALID LINE ignored: {l} ({e})"));
                                 }
@@ -1517,6 +1683,7 @@ impl<'a> Executor<'a> {
                         continue;
                     }
                     if let Some(c) = check {
+                        self.emit(RunEvent::Status("Checking it worked…".into()));
                         if let Err(e) = self.wait_expect(&c, Duration::from_secs(2)) {
                             progress.push(format!("done check failed: {e}"));
                             failed_calls.insert(call);

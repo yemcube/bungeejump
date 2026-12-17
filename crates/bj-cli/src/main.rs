@@ -237,7 +237,7 @@ fn real_main() -> Result<()> {
             let mut ex = Executor::new(p.as_mut(), opts, confirm_on_console());
             let screen = ex.observe(&w)?;
             let planner = bj_brain::planner_from_env()?;
-            let req = bj_brain::PlanRequest { intent, progress: vec![], screen, memory: vec![], think: flag(&mut args, "--think"), image: None };
+            let req = bj_brain::PlanRequest { intent, progress: vec![], screen, memory: vec![], think: flag(&mut args, "--think"), image: None, ..Default::default() };
             let (tx, rx) = std::sync::mpsc::channel();
             planner.plan(&req, tx);
             for ev in rx {

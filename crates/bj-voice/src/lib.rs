@@ -497,6 +497,9 @@ pub struct Segmenter {
     pub level_db: f32,
     /// Most recent speech probability (Silero) or 0/1 (energy).
     pub prob: f32,
+    /// Push-to-talk: while set, pauses do not end the sentence (letting go of the key does, via
+    /// [`Segmenter::cut`]).
+    pub hold: bool,
 }
 
 impl Segmenter {
@@ -514,11 +517,23 @@ impl Segmenter {
             last_speech: Instant::now(),
             level_db: -90.0,
             prob: 0.0,
+            hold: false,
         }
     }
 
     pub fn in_speech(&self) -> bool {
         self.current.is_some()
+    }
+
+    /// End the sentence in progress now (the talk key was let go). None if nothing was said.
+    pub fn cut(&mut self) -> Option<Utterance> {
+        let mut audio = self.current.take()?;
+        let keep = (self.silence_run as usize * FRAME).saturating_sub(RATE * 15 / 100);
+        audio.truncate(audio.len() - keep.min(audio.len()));
+        self.speech_run = 0;
+        self.silence_run = 0;
+        let speech_ms = self.speech_frames * FRAME_MS;
+        ((audio.len() * 1000 / RATE) as u32 >= self.cfg.min_ms && speech_ms >= 160).then(|| Utterance { audio, ended: self.last_speech, cut: Instant::now(), speech_ms })
     }
 
     /// The utterance heard so far (while in speech), for live captions.
@@ -587,7 +602,8 @@ impl Segmenter {
                         self.silence_run += 1;
                     }
                     let len_ms = (buf.len() * 1000 / RATE) as u32;
-                    if self.silence_run * FRAME_MS >= self.cfg.silence_ms || len_ms >= self.cfg.max_ms {
+                    let max_ms = if self.hold { self.cfg.max_ms.max(30_000) } else { self.cfg.max_ms };
+                    if (!self.hold && self.silence_run * FRAME_MS >= self.cfg.silence_ms) || len_ms >= max_ms {
                         let mut audio = self.current.take().unwrap();
                         // Drop most of the trailing silence (keep 150 ms).
                         let keep = (self.silence_run as usize * FRAME).saturating_sub(RATE * 15 / 100);
@@ -941,6 +957,8 @@ pub struct Listener {
     pub thinking: Arc<AtomicBool>,
     /// Live caption of the sentence being spoken (a quick interim decode); empty between sentences.
     pub partial: Arc<std::sync::Mutex<String>>,
+    /// Push-to-talk: set while the talk key is held; clearing it ends the sentence at once.
+    pub hold: Arc<AtomicBool>,
     _stream: Option<cpal::Stream>,
     _worker: Option<worker::Worker>,
 }
@@ -995,14 +1013,24 @@ impl Listener {
         let thinking = Arc::new(AtomicBool::new(false));
         let (lv, sp, dd) = (level.clone(), speech.clone(), dead.clone());
         let vcfg = opts.vad.clone();
+        let hold = Arc::new(AtomicBool::new(false));
+        let hd = hold.clone();
         std::thread::spawn(move || {
             let mut seg = Segmenter::new(vcfg, vad);
             let mut n = 0u64;
             let mut zero_since: Option<Instant> = None;
             let (mut sentence, mut sent_len, mut was_speech) = (0u64, 0usize, false);
             for chunk in arx {
+                let h = hd.load(Ordering::Relaxed);
+                let let_go = seg.hold && !h;
+                seg.hold = h;
                 for u in seg.push(&chunk) {
                     let _ = utx.send(Job::Final(u));
+                }
+                if let_go {
+                    if let Some(u) = seg.cut() {
+                        let _ = utx.send(Job::Final(u));
+                    }
                 }
                 // Live captions: every ~0.6 s of new speech, a quick decode of the sentence so far.
                 let in_speech = seg.in_speech();
@@ -1101,7 +1129,7 @@ impl Listener {
                 });
             }
         });
-        Ok(Listener { rx: trx, lost, crashed: Arc::new(AtomicBool::new(false)), mute, mic: label, level, speech, dead, neural, model: model_name, gpu, thinking, partial, _stream: stream, _worker: None })
+        Ok(Listener { rx: trx, lost, crashed: Arc::new(AtomicBool::new(false)), mute, mic: label, level, speech, dead, neural, model: model_name, gpu, thinking, partial, hold, _stream: stream, _worker: None })
     }
 }
 
@@ -1208,6 +1236,22 @@ mod tests {
         assert_eq!(collapse_repeats("Stop. Stop. Stop. Stop. Stop."), "Stop. Stop.");
         assert_eq!(collapse_repeats("open the door open the door open the door now"), "open the door open the door now");
         assert_eq!(canonical("Hey Bungie, switch to Paint."), canonical("Hey Bungee, Switch to Paint"));
+    }
+
+    #[test]
+    fn holding_the_key_keeps_the_sentence_and_letting_go_ends_it() {
+        let mut s = Segmenter::new(VadConfig { silence_ms: 400, margin_db: 10.0, max_ms: 12000, min_ms: 250, threshold: 0.5 }, None);
+        let quiet: Vec<f32> = (0..RATE).map(|i| ((i * 7919) % 100) as f32 / 100000.0).collect();
+        let tone: Vec<f32> = (0..RATE).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+        s.hold = true;
+        assert!(s.push(&quiet).is_empty());
+        assert!(s.push(&tone).is_empty());
+        assert!(s.push(&quiet).is_empty(), "a pause while the key is held does not end the sentence");
+        assert!(s.push(&tone[..RATE / 2]).is_empty());
+        s.hold = false;
+        let u = s.cut().expect("letting go ends the sentence");
+        assert!(u.audio.len() > RATE * 2, "both parts are in one sentence: {}", u.audio.len());
+        assert!(s.cut().is_none());
     }
 
     #[test]

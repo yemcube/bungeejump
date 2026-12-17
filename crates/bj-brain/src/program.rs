@@ -46,6 +46,12 @@ pub enum Op {
     OpenUrl { url: String, browser: Option<String> },
     /// Ask for a screenshot with the next SCREEN (canvas content is not in the accessibility tree).
     Look,
+    /// Close the SCREEN's window (the window itself, never another window of the app).
+    CloseWindow,
+    /// Move and size the SCREEN's window: "left", "right", "top", "bottom" (halves), "top-left",
+    /// "top-right", "bottom-left", "bottom-right", "quarter" (nearest corner), "left-third",
+    /// "center-third", "right-third", "center", "maximize", "next-monitor".
+    Place(String),
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +79,12 @@ pub enum Line {
     Step(Step),
     Final(Final),
     Narration(String),
+    /// The stages of a longer task, in the user's words (shown as "step 2 of 4").
+    Plan(Vec<String>),
+    /// The plan stage the following steps belong to (1-based).
+    At(usize),
+    /// A lasting fact about the user to keep ("The user's brand is Acme").
+    Remember(String),
 }
 
 pub fn parse_line(line: &str) -> Vec<Result<Line>> {
@@ -95,6 +107,20 @@ fn parse_value(v: &Value, raw: &str) -> Result<Line> {
             _ => None,
         };
         return Ok(Line::Final(Final::Done(check)));
+    }
+    if let Some(p) = o.get("plan").and_then(|p| p.as_array()) {
+        let stages: Vec<String> = p.iter().filter_map(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).take(8).collect();
+        if !stages.is_empty() && o.get("do").is_none() {
+            return Ok(Line::Plan(stages));
+        }
+    }
+    if o.get("do").is_none() {
+        if let Some(n) = o.get("at").and_then(|x| x.as_u64()) {
+            return Ok(Line::At(n.max(1) as usize));
+        }
+        if let Some(r) = o.get("remember").and_then(|x| x.as_str()) {
+            return Ok(Line::Remember(r.trim().to_string()));
+        }
     }
     for (k, f) in [("replan", Final::Replan as fn(String) -> Final), ("ask", Final::Ask), ("fail", Final::Fail)] {
         if let Some(x) = o.get(k) {
@@ -143,6 +169,8 @@ fn parse_value(v: &Value, raw: &str) -> Result<Line> {
         },
         "open_url" | "go_to" | "navigate" => Op::OpenUrl { url: need("url")?, browser: s("browser").filter(|b| !b.is_empty()) },
         "look" | "screenshot" => Op::Look,
+        "close_window" | "close" => Op::CloseWindow,
+        "place" | "move_window" | "snap" => Op::Place(need("where").or_else(|_| need("to"))?.to_lowercase()),
         "wait" => Op::Wait(o.get("ms").and_then(|x| x.as_u64()).unwrap_or(300).min(5000)),
         other => bail!("unknown verb {other:?}"),
     };
@@ -239,5 +267,10 @@ mod tests {
         assert!(matches!(&s.op, Op::OpenUrl { browser: Some(b), .. } if b == "chrome"));
         assert!(matches!(&p(r#"{"do":"look"}"#)[0], Line::Step(Step { op: Op::Look, .. })));
         assert!(parse_line(r#"{"do":"click_at","x":5}"#)[0].is_err(), "click_at without y is an error");
+        assert!(matches!(&p(r#"{"plan":["Open YouTube","Find the channel","Subscribe"]}"#)[0], Line::Plan(v) if v.len() == 3));
+        assert!(matches!(&p(r#"{"at":2}"#)[0], Line::At(2)));
+        assert!(matches!(&p(r#"{"remember":"The user's brand is Acme"}"#)[0], Line::Remember(r) if r.contains("Acme")));
+        assert!(matches!(&p(r#"{"do":"place","where":"Top-Left"}"#)[0], Line::Step(Step { op: Op::Place(w), .. }) if w == "top-left"));
+        assert!(matches!(&p(r#"{"do":"close_window"}"#)[0], Line::Step(Step { op: Op::CloseWindow, .. })));
     }
 }

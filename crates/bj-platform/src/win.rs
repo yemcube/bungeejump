@@ -166,7 +166,7 @@ impl WinPlatform {
         }
         let cond = self.auto.get_control_view_condition().map_err(|e| anyhow!("{e}"))?;
         let want_role = role.as_deref().map(neutral_role);
-        for root in roots {
+        for (root_i, root) in roots.into_iter().enumerate() {
             let Ok(all) = root.find_all_build_cache(TreeScope::Subtree, &cond, &cr) else { continue };
             let mut hits: Vec<(bool, UIElement)> = vec![];
             for e in all {
@@ -194,6 +194,14 @@ impl WinPlatform {
                 }
                 let usable = !e.is_cached_offscreen().unwrap_or(false) && e.is_cached_enabled().unwrap_or(true);
                 hits.push((usable, e));
+            }
+            // Title-bar buttons belong to their own window: never take another window's
+            // "Close" (a dialog without one would otherwise close the app's main window).
+            if root_i > 0 {
+                hits.retain(|(_, e)| {
+                    let n = e.get_cached_name().unwrap_or_default().to_lowercase();
+                    !matches!(n.as_str(), "close" | "minimize" | "minimise" | "maximize" | "maximise" | "restore" | "close window")
+                });
             }
             if !hits.is_empty() {
                 // Usable (on-screen, enabled) first. M3 enforces "exactly one" (review C6).
@@ -1014,15 +1022,142 @@ impl Platform for WinPlatform {
         }
     }
 
-    fn switch_to(&mut self, app: &str) -> Result<Option<WindowInfo>> {
+    fn app_windows(&mut self, app: &str) -> Result<Vec<WindowInfo>> {
         let exe = app_exe(app);
         let al = app.trim().to_lowercase();
-        let found = self.windows()?.into_iter().find(|w| {
-            exe.as_deref().is_some_and(|e| w.process.eq_ignore_ascii_case(e))
-                || w.process.to_lowercase().trim_end_matches(".exe") == al
-                || w.title.to_lowercase().ends_with(&format!("- {al}"))
-                || w.title.to_lowercase() == al
-        });
+        let me = std::process::id();
+        Ok(self.windows()?.into_iter().filter(|w| {
+            w.pid != me
+                && (exe.as_deref().is_some_and(|e| w.process.eq_ignore_ascii_case(e))
+                    || w.process.to_lowercase().trim_end_matches(".exe") == al
+                    || w.title.to_lowercase().ends_with(&format!("- {al}"))
+                    || w.title.to_lowercase() == al)
+        }).collect())
+    }
+
+    fn close_window(&mut self, w: &WindowInfo) -> Result<()> {
+        if kill::requested() {
+            bail!("KILLED");
+        }
+        if w.pid == std::process::id() {
+            bail!("that is bungeejump's own window");
+        }
+        let h = HWND(w.handle as *mut _);
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                bail!("the window is already closed");
+            }
+            PostMessageW(Some(h), WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0)).map_err(|e| anyhow!("close: {e}"))?;
+        }
+        kill::note_injected();
+        Ok(())
+    }
+
+    fn place_window(&mut self, w: &WindowInfo, place: &str) -> Result<()> {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS;
+        use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        if kill::requested() {
+            bail!("KILLED");
+        }
+        let h = HWND(w.handle as *mut _);
+        let work = |m: HMONITOR| unsafe {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(m, &mut mi);
+            mi.rcWork
+        };
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                bail!("the window is gone");
+            }
+            if place == "maximize" {
+                let _ = ShowWindow(h, SW_MAXIMIZE);
+                kill::note_injected();
+                return Ok(());
+            }
+            let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+            let was_max = IsZoomed(h).as_bool();
+            if was_max || IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(h, &mut wr);
+            // The visible frame: Windows 10/11 windows have invisible resize borders around it.
+            let mut fr = wr;
+            let _ = DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut fr as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32);
+            let (bl, bt, br, bb) = (fr.left - wr.left, fr.top - wr.top, wr.right - fr.right, wr.bottom - fr.bottom);
+            let a = work(mon);
+            let (aw, ah) = (a.right - a.left, a.bottom - a.top);
+            let (x, y, cw, ch) = match place {
+                "next-monitor" => {
+                    unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+                        (*(l.0 as *mut Vec<HMONITOR>)).push(m);
+                        BOOL(1)
+                    }
+                    let mut mons: Vec<HMONITOR> = vec![];
+                    let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut mons as *mut _ as isize));
+                    if mons.len() < 2 {
+                        bail!("there is only one screen");
+                    }
+                    let i = mons.iter().position(|m| *m == mon).unwrap_or(0);
+                    let b = work(mons[(i + 1) % mons.len()]);
+                    // Same place and size relative to the work area, on the next screen.
+                    let (bw, bh) = (b.right - b.left, b.bottom - b.top);
+                    let fx = (fr.left - a.left) as f32 / aw as f32;
+                    let fy = (fr.top - a.top) as f32 / ah as f32;
+                    let fw = ((fr.right - fr.left) as f32 / aw as f32).min(1.0);
+                    let fh = ((fr.bottom - fr.top) as f32 / ah as f32).min(1.0);
+                    let r = (b.left + (fx * bw as f32) as i32, b.top + (fy * bh as f32) as i32, (fw * bw as f32) as i32, (fh * bh as f32) as i32);
+                    if was_max {
+                        let _ = SetWindowPos(h, None, r.0 - bl, r.1 - bt, r.2 + bl + br, r.3 + bt + bb, SWP_NOZORDER | SWP_NOACTIVATE);
+                        let _ = ShowWindow(h, SW_MAXIMIZE);
+                        kill::note_injected();
+                        return Ok(());
+                    }
+                    r
+                }
+                _ => {
+                    let place = if place == "quarter" {
+                        // The corner nearest the window's centre.
+                        let (cx, cy) = ((fr.left + fr.right) / 2, (fr.top + fr.bottom) / 2);
+                        match (cx < a.left + aw / 2, cy < a.top + ah / 2) {
+                            (true, true) => "top-left",
+                            (false, true) => "top-right",
+                            (true, false) => "bottom-left",
+                            (false, false) => "bottom-right",
+                        }
+                    } else {
+                        place
+                    };
+                    let (hw, hh, tw) = (aw / 2, ah / 2, aw / 3);
+                    match place {
+                        "left" => (a.left, a.top, hw, ah),
+                        "right" => (a.left + hw, a.top, aw - hw, ah),
+                        "top" => (a.left, a.top, aw, hh),
+                        "bottom" => (a.left, a.top + hh, aw, ah - hh),
+                        "top-left" => (a.left, a.top, hw, hh),
+                        "top-right" => (a.left + hw, a.top, aw - hw, hh),
+                        "bottom-left" => (a.left, a.top + hh, hw, ah - hh),
+                        "bottom-right" => (a.left + hw, a.top + hh, aw - hw, ah - hh),
+                        "left-third" => (a.left, a.top, tw, ah),
+                        "center-third" => (a.left + tw, a.top, tw, ah),
+                        "right-third" => (a.left + 2 * tw, a.top, aw - 2 * tw, ah),
+                        "center" => {
+                            let (cw, ch) = ((aw * 2 / 3).min(fr.right - fr.left).max(aw / 3), (ah * 3 / 4).min(fr.bottom - fr.top).max(ah / 3));
+                            (a.left + (aw - cw) / 2, a.top + (ah - ch) / 2, cw, ch)
+                        }
+                        other => bail!("unknown place {other:?}"),
+                    }
+                }
+            };
+            SetWindowPos(h, None, x - bl, y - bt, cw + bl + br, ch + bt + bb, SWP_NOZORDER | SWP_NOACTIVATE).map_err(|e| anyhow!("move window: {e}"))?;
+        }
+        kill::note_injected();
+        Ok(())
+    }
+
+    fn switch_to(&mut self, app: &str) -> Result<Option<WindowInfo>> {
+        let found = self.app_windows(app)?.into_iter().next();
         if let Some(w) = &found {
             self.activate(w)?;
         }
