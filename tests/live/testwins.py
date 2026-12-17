@@ -1,6 +1,7 @@
 """Test windows for bungeejump's close tests. One process = one "app".
 usage: testwins.py APPNAME LOG CMDFILE TITLE [TITLE...]
-Each window logs "closed <title>" on WM_CLOSE and "ctrlw <title>" on Ctrl+W.
+Each window logs "closed <title>" on WM_CLOSE and "ctrlw <title>" on Ctrl+W. Ctrl+N renames the window
+"New File - APP" (logs "ctrln <title>"), like an app whose new document is not called "Untitled".
 CMDFILE lines: "front <title>" brings that window to the front; "quit" exits."""
 import sys, os, ctypes, tkinter as tk
 app, log, cmdf, titles = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
@@ -17,6 +18,9 @@ for i, t in enumerate(titles):
         if not wins: root.after(300, root.destroy)
     tl.protocol("WM_DELETE_WINDOW", on_close)
     tl.bind("<Control-w>", lambda e, full=full: w(f"ctrlw {full}"))
+    def ctrl_n(e, tl=tl, full=full):
+        w(f"ctrln {full}"); tl.title(f"New File - {app}")
+    tl.bind("<Control-n>", ctrl_n)
     wins[full] = tl
 def front(full):
     tl = wins.get(full)

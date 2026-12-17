@@ -1047,7 +1047,14 @@ impl<'a> Executor<'a> {
                     })?;
                 }
             }
-            Op::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+            Op::Wait(ms) => {
+                // In slices, so Stop works during a wait too.
+                let end = Instant::now() + Duration::from_millis(*ms);
+                while Instant::now() < end {
+                    self.check_kill()?;
+                    std::thread::sleep(Duration::from_millis(30).min(end.saturating_duration_since(Instant::now())));
+                }
+            }
             Op::ClickAt { x, y, button, count } => {
                 let (sx, sy) = self.shot_point(*x, *y)?;
                 if self.opts.show_targets {
@@ -1158,11 +1165,21 @@ impl<'a> Executor<'a> {
         }
         if let Some(e) = &s.then {
             let te = Instant::now();
-            let timeout = if matches!(s.op, Op::OpenApp { .. } | Op::OpenUrl { .. }) { Duration::from_secs(8) } else { Duration::from_secs(3) };
+            let opens = matches!(s.op, Op::OpenApp { .. } | Op::OpenUrl { .. });
+            let timeout = if opens { Duration::from_secs(8) } else { Duration::from_secs(2) };
             let r = self.wait_expect(e, timeout);
             let ms = te.elapsed().as_secs_f64() * 1000.0;
             self.trace.ev("expect", json!({ "ok": r.is_ok(), "wait_ms": ms, "err": r.as_ref().err().map(|e| e.to_string()) }));
-            r.map_err(|err| anyhow!("expectation failed after {:.0} ms: {err}", ms))?;
+            if let Err(err) = r {
+                self.check_kill()?;
+                // The guess of what would change was wrong, but the step did change the window
+                // ("New File" where it expected "Untitled"): not a failure, look again.
+                let now = self.p.foreground_window().unwrap_or_default();
+                if !opens && !now.title.is_empty() && now.title != fg_info.title {
+                    bail!("{SOFT}the expected change ({err}) did not show, but the window is now \"{}\"", now.title);
+                }
+                bail!("expectation failed after {:.0} ms: {err}", ms);
+            }
             if matches!(s.op, Op::OpenApp { .. } | Op::OpenUrl { .. }) {
                 // The expectation confirmed the launched app's window: admit its process.
                 if let Ok(w) = self.p.foreground_window() {
@@ -1976,6 +1993,8 @@ impl<'a> Executor<'a> {
         // Canvas work (drawing, design tools) needs look-act-check rounds: allow a few more.
         let mut budget = self.opts.max_calls;
         let mut verify_forced = false;
+        let mut round_sigs: Vec<String> = vec![];
+        let mut repeats = 0u32;
         self.pointer_unchecked = false;
         let mut call = 0u32;
         while call < budget {
@@ -1983,6 +2002,10 @@ impl<'a> Executor<'a> {
             let call = call - 1;
             if started.elapsed() > self.opts.max_time {
                 return Ok(Outcome::Failed("time budget exhausted".into()));
+            }
+            if self.p.kill_requested() {
+                self.trace.ev("killed", json!({ "where": "round" }));
+                return Ok(Outcome::Killed);
             }
             // What the user said while we worked steers this round (Skydive-style "no, up, up").
             self.pull_steer();
@@ -2073,7 +2096,7 @@ impl<'a> Executor<'a> {
                 }
             }
             self.emit(RunEvent::Status(
-                if image.is_some() { "Looking at the screen…" } else if think { "Taking a closer look…" } else if call == 0 { "Thinking…" } else { "Planning the next step…" }.into(),
+                if think { "Thinking it through…" } else if image.is_some() { "Looking at the screen…" } else if call == 0 { "Working out the steps…" } else { "Checking the screen…" }.into(),
             ));
             let req = PlanRequest {
                 intent: intent.to_string(),
@@ -2105,7 +2128,19 @@ impl<'a> Executor<'a> {
             // Held gated steps (review E1): when a step needs confirmation, collect the rest of the
             // program first, so the user approves it knowing everything that follows.
             let mut held: Vec<(Step, String)> = vec![];
-            for ev in rx {
+            loop {
+                let ev = match rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(ev) => ev,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if self.p.kill_requested() {
+                            // The model's reply is dropped; its thread ends on its own.
+                            self.trace.ev("killed", json!({ "where": "waiting for the planner", "call": call }));
+                            return Ok(Outcome::Killed);
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 match ev {
                     PlanEvent::Line(l) => {
                         self.trace.ev("line", json!({ "call": call, "text": l }));
@@ -2157,6 +2192,16 @@ impl<'a> Executor<'a> {
                                         }
                                     }
                                     Err(e) if format!("{e:#}").contains("KILLED") => return Ok(Outcome::Killed),
+                                    Err(e) if format!("{e:#}").contains(SOFT) => {
+                                        let m = format!("{e:#}");
+                                        let why = &m[m.find(SOFT).unwrap() + SOFT.len()..];
+                                        steps_run += 1;
+                                        run_steps.push((call, Value::Null));
+                                        progress.push(format!("done: {}; {why}. Look at the SCREEN: the rest of that program was not run.", self.done_text(&s)));
+                                        final_line = Some(Final::Replan(why.to_string()));
+                                        final_raw = "{\"replan\":\"window changed\"}".into();
+                                        break;
+                                    }
                                     Err(e) => {
                                         self.say(&format!("  FAIL {} -> {e:#}", short(&s.raw, 70)));
                                         progress.push(format!("FAILED: {} -> {e:#}", s.raw));
@@ -2256,8 +2301,33 @@ impl<'a> Executor<'a> {
             }
             if failure.is_some() {
                 failed_calls.insert(call);
-                think = true; // escalate the next round (R3 -> R3+)
+                // Escalate (R3 -> R3+) on the second failure; thinking costs 1-3 s a call, and one
+                // look at the screen fixes most first failures.
+                if failed_calls.len() >= 2 {
+                    think = true;
+                } else {
+                    self.want_look = true;
+                }
                 continue;
+            }
+            // The same program again with no failure: the planner is going round in circles
+            // (select drafts: the same two clicks, three rounds in a row).
+            let sig: Vec<String> = run_steps.iter().filter(|(c, _)| *c == call).map(|(_, v)| v.to_string()).collect();
+            if steps_run > 0 && matches!(final_line, Some(Final::Replan(_))) {
+                let sig = format!("{steps_run}:{}", sig.join("|"));
+                if let Some(k) = round_sigs.iter().position(|x| *x == sig) {
+                    repeats += 1;
+                    self.trace.ev("repeated_program", json!({ "call": call, "same_as": k, "repeats": repeats }));
+                    if repeats >= 2 {
+                        return Ok(Outcome::Failed("I kept doing the same steps and nothing new happened, so I stopped".into()));
+                    }
+                    progress.push(
+                        "NOTE: you just ran exactly the same steps as an earlier round. Do not run them again. \
+                         If the SCREEN shows the request is done, reply {\"done\":{}}; otherwise try a different way."
+                            .into(),
+                    );
+                }
+                round_sigs.push(sig);
             }
             match final_line {
                 Some(Final::Done(check)) => {
@@ -2324,6 +2394,10 @@ impl<'a> Executor<'a> {
                     self.trace.ev("done", json!({ "calls": call + 1, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0 }));
                     return Ok(Outcome::Done);
                 }
+                Some(Final::Lookup(_)) if call == 0 && !asks_how(intent) => {
+                    self.trace.ev("lookup_deferred", json!({}));
+                    progress.push("NOTE: no lookup yet: do it from the SCREEN first (most requests are one or two clicks). Look it up only if a try fails.".into());
+                }
                 Some(Final::Lookup(q)) => {
                     lookups += 1;
                     if lookups > 2 {
@@ -2350,6 +2424,12 @@ impl<'a> Executor<'a> {
         }
         Ok(Outcome::Failed(format!("call budget ({budget}) exhausted")))
     }
+}
+
+/// The user asked how to do something, or to look it up: a web lookup is the point, not a detour.
+fn asks_how(intent: &str) -> bool {
+    let i = intent.to_lowercase();
+    ["how ", "how?", "look up", "lookup", "search the web", "google ", "find out", "what is", "what's"].iter().any(|w| i.contains(w))
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -2413,6 +2493,8 @@ const BROWSER_EXES: &[&str] = &["chrome.exe", "msedge.exe", "firefox.exe", "brav
 pub const NEED_AI: &str = "needs the AI: ";
 /// A reflex error that is really a question for the user.
 const ASK: &str = "ask the user: ";
+/// A step that did something other than what its `then` expected: look again, it is not a failure.
+const SOFT: &str = "SOFT_EXPECT: ";
 
 pub fn needs_ai(o: &Outcome) -> bool {
     matches!(o, Outcome::Failed(m) if m.contains(NEED_AI))

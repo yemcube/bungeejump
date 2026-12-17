@@ -440,8 +440,9 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
             for job in jobs {
                 if job.id < shared.cancel_below.load(Ordering::SeqCst) {
                     shared.active.lock().unwrap().retain(|(i, _, _)| *i != job.id);
-                    diary::write("dropped", json!({ "id": job.id, "why": "paused" }));
-                    shared.send(Event::Finished { id: job.id, outcome: "Cancelled: paused".into(), ok: false, route: "", ms: 0 });
+                    let why = if shared.paused.load(Ordering::SeqCst) { "paused" } else { "stopped" };
+                    diary::write("dropped", json!({ "id": job.id, "why": why }));
+                    shared.send(Event::Finished { id: job.id, outcome: format!("Cancelled: {why}"), ok: false, route: "", ms: 0 });
                     continue;
                 }
                 diary::write("run", json!({ "id": job.id, "intent": job.intent, "verify_first": job.verify.is_some() }));
@@ -541,6 +542,8 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                 let (outcome, ok, route) = match res {
                     Ok((Outcome::Done, r)) => ("Done".to_string(), true, r),
                     Ok((Outcome::Killed, r)) => {
+                        // Stop means stop: requests said while this one ran are dropped too.
+                        shared.cancel_below.store(shared.next_id.load(Ordering::SeqCst), Ordering::SeqCst);
                         let why = match kill_reason() {
                             "takeover" => "Stopped: you used the mouse or keyboard",
                             "esc" => "Stopped (Esc)",

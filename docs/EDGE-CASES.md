@@ -7,6 +7,8 @@ wrong. Every case has a test. The **Test** column says which one:
 - **close**: `python tests/live/closetest.py 3`. Live, against Tk test windows only.
 - **voice**: `python tests/live/voicetest.py`. Windows voices speak the phrases (Indian English Ravi
   and Heera, British George), clean and with room noise; Whisper hears them.
+- **speed**: `python tests/live/speedtest.py 3`. A fake AI (`tests/live/fakeai.py`, no API calls) that is
+  slow or repeats itself on purpose; measures how fast Stop works.
 - **e2e**: `python tests/live/e2e.py 3`. The real app hears a sentence through its microphone input
   and acts on the test windows.
 - **code**: checked by reading the code path; no automated test drives it yet.
@@ -22,6 +24,7 @@ Last run (17 Dec 2026):
 | close | 45/45 (3 rounds × 15) |
 | voice | 3 rounds × 114 clips: 113 right, 1 asked first, 0 wrong |
 | e2e | 9/9 (3 rounds × 3) |
+| speed | 15/15 (3 rounds × 5); Stop took 14-34 ms |
 
 ## 1. Hearing: speech to words
 
@@ -101,6 +104,23 @@ start and stop speaking. Unsure sentences get a second, more careful decode.
 | 6.1 | "Enter", "press enter", "hit return" | Presses Enter. No AI call; before, this took 6 planner calls and 13 s | unit, voice |
 | 6.2 | "escape", "press esc", "press tab", "press space", "press backspace" | That key | unit |
 | 6.3 | "show desktop", "minimize everything" | Win+D | unit |
+
+## 7. Stop, speed, and showing that it is working
+
+From a real session (17 Dec, 20:32): "select drafts" took 12.8 s and 8 AI calls, Stop took up to 3 s to
+take effect, and a request said while another ran started right after Stop.
+
+| # | Case | Before | Now | Test |
+|---|---|---|---|---|
+| 7.1 | Stop while the AI is still answering | Waited for the AI's next line (up to 3 s) | Stops in under 50 ms; the AI's late answer is dropped | speed |
+| 7.2 | Stop between steps of a streamed program, or during a wait step | Up to the length of the wait (5 s) | Under 50 ms | speed |
+| 7.3 | Stop, then what you said while it ran | Ran right after the stop | Dropped: Stop stops everything queued too | code |
+| 7.4 | A step changes the window, just not as the AI guessed ("New File" where it expected "Untitled") | Counted as a failure after a 3 s wait, then a slow "thinking" retry | Counted as done; it looks at the screen again (2 s wait at most) | speed |
+| 7.5 | A step really fails | Every retry used slow thinking mode (+1-3 s per call) | The first retry looks at a screenshot; thinking mode only from the second failure | code |
+| 7.6 | The AI repeats the same steps round after round | Ran until its call budget ran out | Told once; stopped on the third time with "I kept doing the same steps…" | speed |
+| 7.7 | The AI wants a web lookup before trying anything ("select drafts") | 2.4 s lookup first | Told to try from the screen first; lookups only after a try fails, or when you ask how to do something | code |
+| 7.8 | Is it working or stuck? | "Thinking…" with no clock | A running clock first, then what it is doing and the last step done: "4s · checking the screen… · did: click “Drafts”". Pressing Stop shows "stopping…" at once | GUI check |
+| 7.9 | A request said while another runs | The bar showed the waiting one ("starting…") and hid the one running | The bar shows the one running | code |
 
 ## Known limits
 

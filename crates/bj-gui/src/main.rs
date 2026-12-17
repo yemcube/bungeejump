@@ -223,6 +223,8 @@ struct Item {
     /// The stages of a longer request and the one it is on (1-based; 0 = planned, not started).
     plan: Vec<String>,
     at: usize,
+    /// When it started running (not when it was heard: it may wait in the queue).
+    started: Option<Instant>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -287,6 +289,8 @@ struct App {
     voice: Option<VoiceInfo>,
     voice_error: Option<String>,
     toast: Option<(String, Instant)>,
+    /// Stop was pressed: say so at once, before the run has wound down.
+    stopping: Option<Instant>,
     tray_rx: Receiver<TrayCmd>,
     _tray: Option<tray_icon::TrayIcon>,
     quitting: bool,
@@ -500,6 +504,7 @@ impl App {
             voice: None,
             voice_error: None,
             toast: None,
+            stopping: None,
             tray_rx,
             _tray: tray,
             quitting: false,
@@ -612,6 +617,7 @@ impl App {
             status: String::new(),
             plan: vec![],
             at: 0,
+            started: None,
         });
         self.items.truncate(200);
     }
@@ -769,7 +775,9 @@ impl App {
                 Event::Started { id } => {
                     if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
                         it.state = ItemState::Working;
+                        it.started = Some(Instant::now());
                     }
+                    self.stopping = None;
                 }
                 Event::Step { id, text } => {
                     if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
@@ -856,8 +864,10 @@ impl App {
         }
     }
 
+    /// The request running now; else the next one waiting. (Newest items are first, so a request
+    /// said while another runs must not hide the one that is running.)
     fn current(&self) -> Option<&Item> {
-        self.items.iter().find(|i| i.state == ItemState::Working || i.state == ItemState::Queued)
+        self.items.iter().find(|i| i.state == ItemState::Working).or_else(|| self.items.iter().rev().find(|i| i.state == ItemState::Queued))
     }
 
     /// `--demo`: which scripted step is showing, and how far into it (seconds).
@@ -944,17 +954,29 @@ impl App {
         }
         if busy {
             if let Some(it) = self.current() {
-                let now = if !it.status.is_empty() { it.status.clone() } else if it.step.is_empty() { "starting…".to_string() } else { it.step.clone() };
-                let sub = if it.plan.is_empty() {
-                    now
-                } else if it.at == 0 {
-                    format!("{} steps planned · {now}", it.plan.len())
+                if self.stopping.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+                    return Line { mood: Mood::Working, text: it.intent.clone(), sub: "stopping…".into() };
+                }
+                // A running clock first (the compact bar cuts the end off), then what it is doing
+                // now, then the last thing it did: "4s · checking the screen… · did: click “Drafts”".
+                let secs = it.started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                let now = if !it.status.is_empty() {
+                    let s = it.status.trim_end_matches('…').to_lowercase();
+                    if it.step.is_empty() { format!("{s}…") } else { format!("{s}… · did: {}", it.step) }
+                } else if it.step.is_empty() {
+                    "getting ready…".to_string()
                 } else {
-                    format!("step {} of {} · {}", it.at, it.plan.len(), it.plan[it.at - 1])
+                    format!("{}…", it.step)
                 };
-                return Line { mood: Mood::Working, text: it.intent.clone(), sub };
+                let sub = if !it.plan.is_empty() && it.at > 0 {
+                    format!("step {} of {}: {} · {now}", it.at, it.plan.len(), it.plan[it.at - 1])
+                } else {
+                    now
+                };
+                return Line { mood: Mood::Working, text: it.intent.clone(), sub: format!("{secs}s · {sub}") };
             }
         }
+
         if self.meter.thinking.load(Ordering::Relaxed) && !paused {
             return Line { mood: Mood::Thinking, text: if partial.is_empty() { "Understanding…".into() } else { partial }, sub: String::new() };
         }
@@ -1079,7 +1101,10 @@ impl App {
                 self.shared.answer(a == Act::Yes);
                 self.ask = None;
             }
-            Act::Stop => agent::stop_current(),
+            Act::Stop => {
+                agent::stop_current();
+                self.stopping = Some(Instant::now());
+            }
         }
     }
 

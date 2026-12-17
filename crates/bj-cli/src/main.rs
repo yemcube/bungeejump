@@ -305,6 +305,14 @@ fn real_main() -> Result<()> {
             };
             let planner = bj_brain::planner_from_env().ok();
             let t_submit = *T_SUBMIT.get().unwrap();
+            // Tests: press Stop this long after the start, as the app's Stop button does.
+            if let Some(ms) = std::env::var("BJ_TEST_STOP_AFTER_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    eprintln!("[test: stop pressed at {:.0} ms]", t_submit.elapsed().as_secs_f64() * 1e3);
+                    bj_platform::kill::request();
+                });
+            }
             let (out, route) = bj_exec::run_command(p.as_mut(), &intent, t_submit, planner, confirm_on_console(), start, opts)?;
             let ms = t_submit.elapsed().as_secs_f64() * 1e3;
             if let Some(path) = bj_exec::last_trace() {
@@ -314,7 +322,7 @@ fn real_main() -> Result<()> {
                 Outcome::Done => eprintln!("DONE in {ms:.0} ms (route {route})"),
                 Outcome::Asked(q) => eprintln!("QUESTION ({route}): {q}"),
                 Outcome::Failed(r) => bail!("FAILED after {ms:.0} ms ({route}): {r}"),
-                Outcome::Killed => bail!("KILLED by user"),
+                Outcome::Killed => bail!("KILLED by user after {ms:.0} ms"),
             }
         }
         _ => {
