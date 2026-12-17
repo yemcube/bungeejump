@@ -254,11 +254,36 @@ fn execute(
 
 /// Transcribe a WAV file and (unless --dry) run what it says, for testing without a microphone.
 fn run_file(p: &mut dyn Platform, model: &std::path::Path, file: &str, dry: bool, gpu: bool, mode: WakeMode) -> Result<()> {
-    let audio = bj_voice::read_wav(std::path::Path::new(file))?;
     let t_load = Instant::now();
     let mut tr = bj_voice::Transcriber::load(model, gpu)?;
+    if let Ok(v) = std::env::var("BJ_VOICE_VOCAB") {
+        tr.prompt = format!("{} {}", bj_voice::DEFAULT_PROMPT, v.trim());
+    }
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let _ = tr.transcribe(&vec![0.0; bj_voice::RATE], false);
+    // Several files (comma-separated) share one model load: a quick regression run.
+    let files: Vec<&str> = file.split(',').map(str::trim).filter(|f| !f.is_empty()).collect();
+    if files.len() > 1 {
+        for f in files {
+            let audio = bj_voice::read_wav(std::path::Path::new(f))?;
+            let t0 = Instant::now();
+            let got = bj_voice::recognize(&mut tr, &audio, 0.80)?;
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let front = std::env::var("BJ_VOICE_FRONT").unwrap_or_default();
+            match got {
+                None => println!("{f}\t(no speech)\t-\t{ms:.0}"),
+                Some((r, check)) => {
+                    let heard = match bj_voice::classify(&r.text, mode) {
+                        Heard::Command(c) => bj_voice::fix_heard(&c, &front),
+                        h => format!("{h:?}"),
+                    };
+                    println!("{f}\t{}\t{heard}\t{ms:.0}\t{:.2}\t{}", r.text, r.conf, matches!(check, bj_voice::Check::Unsure { .. }));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let audio = bj_voice::read_wav(std::path::Path::new(file))?;
     let t0 = Instant::now();
     let Some((r, check)) = bj_voice::recognize(&mut tr, &audio, 0.80)? else {
         println!("text: (no speech)\nwhisper: {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);

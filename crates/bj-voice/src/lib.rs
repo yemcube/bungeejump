@@ -86,7 +86,76 @@ const VERBS: &[&str] = &[
     "star", "label", "invite", "post", "tweet", "publish", "comment", "respond", "fix", "change", "convert", "plan",
     "help", "browse", "visit", "load", "watch", "stream", "chat", "ping", "dm", "whatsapp", "drag", "drop", "double",
     "right", "hover", "minimise", "type", "spell", "dictate", "list", "count", "measure", "compare", "generate",
+    "elaborate", "expand", "enlarge", "shrink", "extend", "shorten", "lengthen", "rewrite", "rephrase", "improve", "polish",
+    "center", "centre", "fit", "stretch", "color", "colour", "paint", "sketch", "apply", "adjust", "tweak", "swap", "replace",
+    "arrange", "distribute", "unlock", "continue", "retry", "proceed", "submit", "confirm", "approve", "reject", "finish",
+    "complete", "clean", "wipe", "erase", "outline", "animate", "preview", "present", "hit", "push", "escape", "esc", "return",
 ];
+
+/// A command of one word must be one of these ("Stop.", "Undo."); other lone words ("Go.", "Right?",
+/// "Like.") are chatter far more often than commands.
+const SINGLE: &[&str] = &["stop", "pause", "play", "resume", "next", "previous", "skip", "mute", "unmute", "undo", "redo", "copy",
+    "paste", "cut", "save", "refresh", "reload", "back", "enter", "escape", "esc", "screenshot", "minimize", "minimise", "maximize",
+    "maximise", "restore", "compose", "send", "close", "print", "submit", "continue", "retry", "fullscreen", "zoom", "shuffle", "help"];
+
+/// Field values said while filling something in: "subject to be hello", "body could be welcome to
+/// the team", "title is Q3 report" -> "set the subject to hello".
+fn field_value(w: &[&str]) -> Option<String> {
+    const FIELDS: &[&str] = &["subject", "body", "title", "heading", "caption", "description", "message", "text", "name", "recipient",
+        "to", "cc", "bcc", "label", "tagline", "headline", "bio", "status", "comment", "reply", "note", "email", "mail", "content"];
+    const LINKS: &[&[&str]] = &[&["to", "be"], &["should", "be"], &["could", "be"], &["would", "be"], &["will", "be"], &["must", "be"],
+        &["can", "be"], &["is"], &["as"], &["has"], &["equals"], &["says"], &["should", "say"], &["to", "say"]];
+    let w = if w.first() == Some(&"the") { &w[1..] } else { w };
+    let field = *w.first()?;
+    if !FIELDS.contains(&field) || w.len() < 3 || w.len() > 24 {
+        return None;
+    }
+    // "the subject of the email to be hello"
+    let mut i = 1;
+    if w.get(1) == Some(&"of") {
+        i = w.iter().position(|x| LINKS.iter().any(|l| l[0] == *x)).unwrap_or(w.len());
+    }
+    let link = LINKS.iter().find(|l| w.len() > i + l.len() && w[i..i + l.len()] == l[..])?;
+    let value = w[i + link.len()..].join(" ");
+    (!value.is_empty()).then(|| format!("set the {field} to {value}"))
+}
+
+/// Words speech-to-text often gets wrong in commands, fixed ("charge gpt" -> "chatgpt",
+/// "align the status quo" -> "align the status bar"). `front` is the app in front ("ChatGPT"):
+/// "new chart" means "new chat" in a chat app.
+pub fn fix_heard(cmd: &str, front: &str) -> String {
+    let mut t = format!(" {} ", cmd.trim());
+    const SAME: &[(&str, &str)] = &[
+        (" charge gpt ", " chatgpt "), (" charged gpt ", " chatgpt "), (" chargegpt ", " chatgpt "), (" chad gpt ", " chatgpt "),
+        (" chat gbt ", " chatgpt "), (" chat gpd ", " chatgpt "), (" chargipity ", " chatgpt "), (" chat gpt ", " chatgpt "),
+        (" jet gpt ", " chatgpt "), (" chad gbt ", " chatgpt "), (" charge gbt ", " chatgpt "), (" chargpt ", " chatgpt "),
+        (" status quo ", " status bar "), (" shades bar ", " status bar "), (" shed spar ", " status bar "), (" shed bar ", " status bar "),
+        (" states bar ", " status bar "), (" stated bar ", " status bar "), (" status par ", " status bar "), (" statusbar ", " status bar "),
+        (" status spar ", " status bar "), (" sheds bar ", " status bar "), (" stage bar ", " status bar "),
+        (" fig ma ", " figma "), (" figure ma ", " figma "), (" sigma file ", " figma file "), (" pigma ", " figma "),
+        (" g mail ", " gmail "), (" jeemail ", " gmail "),
+    ];
+    for (a, b) in SAME {
+        while let Some(i) = t.find(a) {
+            t.replace_range(i..i + a.len(), b);
+        }
+    }
+    // "I'll end it to the top" / "a line that to the left": "align ... to the <side>".
+    for lead in [" i'll end ", " i'll and ", " a line ", " allign ", " i line ", " aline "] {
+        if t.starts_with(lead) && [" top ", " bottom ", " left ", " right ", " center ", " centre ", " middle "].iter().any(|x| t.ends_with(x)) {
+            t = format!(" align {}", &t[lead.len()..]);
+        }
+    }
+    let f = front.to_lowercase();
+    let chat_app = ["chatgpt", "claude", "copilot", "gemini", "whatsapp", "teams", "slack", "discord", "telegram", "messenger", "perplexity", "chat"]
+        .iter().any(|a| f.contains(a));
+    if chat_app {
+        for (a, b) in [(" new chart ", " new chat "), (" new charts ", " new chat "), (" neochart ", " new chat "), (" the chart ", " the chat ")] {
+            t = t.replace(a, b);
+        }
+    }
+    t.trim().to_string()
+}
 
 /// Hindi / Hinglish command endings as Whisper writes them, and the English verb they mean
 /// ("Gmail kholo" -> "open gmail", "volume badhao" -> "volume up").
@@ -147,7 +216,28 @@ pub fn looks_like_command(text: &str) -> Option<String> {
     if let Some(h) = from_hinglish(w) {
         return Some(h);
     }
+    if let Some(f) = field_value(w) {
+        return Some(f);
+    }
     let first = w[0];
+    // Chatter that starts like a command: "Go.", "Right?", "Open, yes.", "Like a dick sister".
+    if w.len() == 1 && !SINGLE.contains(&first) {
+        return None;
+    }
+    if w.len() == 1 && text.trim_end().ends_with('?') {
+        return None;
+    }
+    if w.len() == 2 && ["yes", "no", "okay", "ok", "yeah", "please", "right", "sure"].contains(&w[1]) {
+        return None;
+    }
+    const LIKE_WHAT: &[&str] = &["this", "the", "it", "that", "video", "post", "song", "photo", "tweet", "comment", "reel", "page", "track"];
+    if first == "like" && !w.get(1).is_some_and(|x| LIKE_WHAT.contains(x)) {
+        return None;
+    }
+    const DIR_NEXT: &[&str] = &["click", "clicking", "arrow", "key", "half", "side", "corner", "a", "by", "little", "bit", "more", "twice", "once", "one", "two", "three", "to", "on", "of"];
+    if ["right", "left", "up", "down"].contains(&first) && !w.get(1).is_some_and(|x| DIR_NEXT.contains(x)) {
+        return None;
+    }
     // A question about the screen ("How many views does it have?", "What's the weather?").
     // Whisper ends questions with "?"; chatter questions are rarer than chatter statements.
     const QUESTION: &[&str] = &["how", "what", "what's", "whats", "which", "who", "who's", "when", "where", "is", "are", "does", "do", "did", "was", "were"];
@@ -333,7 +423,7 @@ fn check_memory(model: &Path) -> Result<()> {
     Ok(())
 }
 
-pub const DEFAULT_PROMPT: &str = "Open Gmail in Chrome. Draft an email to Amma. Open Figma and draw a rectangle. Play Arijit Singh songs on YouTube. Book an Ola cab. Send hi on WhatsApp. Set volume to 30. Open Swiggy, Zomato, Notion, Spotify. Search Flipkart offers.";
+pub const DEFAULT_PROMPT: &str = "Open Gmail in Chrome. Draft an email to Amma. Open Claude. Open ChatGPT and start a new chat. Open Figma, add a status bar and align it to the top. Close the tab. Play Arijit Singh songs on YouTube. Send hi on WhatsApp. Set volume to 30. Open Swiggy, Zomato, Notion, Spotify, Paint.";
 
 impl Transcriber {
     pub fn load(model: &Path, gpu: bool) -> Result<Transcriber> {
@@ -1256,6 +1346,56 @@ mod tests {
         assert_eq!(collapse_repeats("Stop. Stop. Stop. Stop. Stop."), "Stop. Stop.");
         assert_eq!(collapse_repeats("open the door open the door open the door now"), "open the door open the door now");
         assert_eq!(canonical("Hey Bungie, switch to Paint."), canonical("Hey Bungee, Switch to Paint"));
+    }
+
+    /// Sentences from real use: commands that were dropped as chatter, chatter that ran as a
+    /// command, and words speech-to-text got wrong.
+    #[test]
+    fn heard_in_real_use() {
+        let c = |s: &str| classify(s, WakeMode::Always);
+        let cmd = |s: &str| match c(s) {
+            Heard::Command(x) => x,
+            h => panic!("{s:?} should be a command, got {h:?}"),
+        };
+        let other = |s: &str| assert!(matches!(c(s), Heard::Other(_)), "{s:?} should be ignored, got {:?}", c(s));
+        // Dropped before, commands now.
+        assert_eq!(cmd("Subject to be Hello."), "set the subject to hello");
+        assert_eq!(cmd("Subject has hello."), "set the subject to hello");
+        assert_eq!(cmd("Body could be welcome to the team."), "set the body to welcome to the team");
+        assert_eq!(cmd("The subject of the email should be Q3 numbers."), "set the subject to q3 numbers");
+        assert_eq!(cmd("Elaborate the body."), "elaborate the body");
+        assert_eq!(cmd("Expand the body to more professional."), "expand the body to more professional");
+        assert_eq!(cmd("Enlarge the canvas."), "enlarge the canvas");
+        assert_eq!(cmd("Expand the canvas."), "expand the canvas");
+        assert_eq!(cmd("Enter."), "enter");
+        assert_eq!(cmd("Stop."), "stop");
+        assert_eq!(cmd("Close it."), "close it");
+        assert_eq!(cmd("Undo."), "undo");
+        assert_eq!(cmd("Right click on the file."), "right click on the file");
+        assert_eq!(cmd("Like this video."), "like this video");
+        assert_eq!(cmd("Open it."), "open it");
+        // Chatter that ran as a command before, ignored now.
+        other("Let's go.");
+        other("Right?");
+        other("Open, yes.");
+        other("Like a dick sister.");
+        other("Go.");
+        other("Up.");
+        other("Okay.");
+        other("Startup.");
+        other("I went to the market and it was crowded.");
+        other("Thank you, gentlemen.");
+        // Misheard words, fixed.
+        assert_eq!(fix_heard("open charge gpt", ""), "open chatgpt");
+        assert_eq!(fix_heard("open charged gpt again", ""), "open chatgpt again");
+        assert_eq!(fix_heard("align the status quo to the top", "Figma"), "align the status bar to the top");
+        assert_eq!(fix_heard("put the shades bar in frame 4", ""), "put the status bar in frame 4");
+        assert_eq!(fix_heard("remove other things apart from circle and shed spar", ""), "remove other things apart from circle and status bar");
+        assert_eq!(fix_heard("i'll end it to the top", ""), "align it to the top");
+        assert_eq!(fix_heard("open new chart", "ChatGPT"), "open new chat");
+        assert_eq!(fix_heard("open new chart", "Excel"), "open new chart");
+        assert_eq!(fix_heard("draw a chart", "ChatGPT"), "draw a chart");
+        assert_eq!(fix_heard("open spotify", "ChatGPT"), "open spotify");
     }
 
     #[test]

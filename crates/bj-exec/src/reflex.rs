@@ -25,6 +25,9 @@ pub enum Reflex {
     Close { app: Option<String>, all: bool },
     /// Close the current tab (ctrl+w in the front window).
     CloseTab,
+    /// Close every app window ("close everything"), or all but the one in front ("close the
+    /// other windows"). Asks first.
+    CloseAll { keep_top: bool },
     /// A new tab in the front browser window (or the first browser window): ctrl+t.
     NewTab,
     /// Switch to an open browser tab by its title ("go to the Zoho tab", "go to Zoho Mail in Chrome").
@@ -97,11 +100,14 @@ fn window_words(app: &str) -> Option<String> {
 /// Window, tab and memory commands: "close it", "close chrome", "move this to the left half",
 /// "put chrome in the top right corner", "remember my brand is Acme".
 fn windows_and_memory(s: &str) -> Option<Reflex> {
-    static W: OnceLock<[Regex; 10]> = OnceLock::new();
-    let [close_this, close_tab, new_tab, close_app, place_to, place_bare, make_size, remember, forget, recall] = W.get_or_init(|| {
+    static W: OnceLock<[Regex; 12]> = OnceLock::new();
+    let [close_this, close_tab, new_tab, close_app, place_to, place_bare, make_size, remember, forget, recall, close_all, close_others] = W.get_or_init(|| {
         [
-            re(r"^(?:close|shut)(?:\s+(?:it|this|that|this window|that window|the window|the current window|current window|window))?$"),
-            re(r"^close\s+(?:(?:this|the|that|current|the current)\s+)?tab$"),
+            // "close it", "close the top one", "close the app in front", "close whatever is on top":
+            // the window in front (the topmost app window, never bungeejump or the taskbar).
+            re(r"^(?:close|shut|quit|exit)(?:\s+(?:it|this|that|this one|that one|the top one|the one on top|the one in front|whatever is on top|whatever's on top|what's on top|the top (?:window|app|application|program)|the front (?:window|app|application|program)|the (?:app|window|program) (?:on top|in front)|(?:this|that|the|the current|current|the active|the focused|active|focused) (?:window|app|application|program)|window|app|it down|it now|it up))?$"),
+            // "close the stab" / "close tap": how speech-to-text often hears "close the tab".
+            re(r"^close\s+(?:(?:this|the|that|current|the current|a|one)\s+)?(?:tab|stab|tap|tabb)$"),
             // "open your tab" is how Whisper often hears "open new tab".
             re(r"^(?:open\s+|start\s+)?(?:a\s+|another\s+|one\s+)?(?:new|your|a new)\s+tab(?:\s+(?:in|on)\s+(?:the\s+)?(?:browser|chrome|edge|firefox|brave))?$"),
             re(r"^(close|shut|quit|exit)\s+(?:the\s+|all\s+(?:the\s+)?)?([a-z0-9][a-z0-9 .+&'-]{0,30}?)(?:\s+(windows?|app|application|completely))?$"),
@@ -111,8 +117,16 @@ fn windows_and_memory(s: &str) -> Option<Reflex> {
             re(r"^(?:remember|note|keep in mind|don't forget|do not forget)\s+(?:that\s+)?(.+)$"),
             re(r"^forget\s+(?:that\s+|about\s+)?(.+)$"),
             re(r"^what do you (?:know|remember)(?: about me)?$|^what have you learned(?: about me)?$"),
+            re(r"^(?:close|quit|shut)\s+(?:everything|all|all of them|all (?:the\s+)?(?:windows|apps|applications|programs)|every (?:window|app))(?:\s+(?:that'?s?|which is|that are)\s+open)?$"),
+            re(r"^(?:close|quit|shut)\s+(?:all\s+)?(?:the\s+)?(?:other|others|rest)(?:\s+(?:windows|apps|applications|programs|ones))?$|^(?:close|quit)\s+(?:everything|all)\s+(?:else|(?:except|but)\s+(?:this|this one|this window|this app|the top one))$"),
         ]
     });
+    if close_all.is_match(s) {
+        return Some(Reflex::CloseAll { keep_top: false });
+    }
+    if close_others.is_match(s) {
+        return Some(Reflex::CloseAll { keep_top: true });
+    }
     if recall.is_match(s) {
         return Some(Reflex::Recall);
     }
@@ -138,8 +152,15 @@ fn windows_and_memory(s: &str) -> Option<Reflex> {
     }
     if let Some(c) = close_app.captures(s) {
         let app = c[2].trim();
-        let bad = ["tab", "tabs", "file", "folder", "document", "door", "deal", "everything", "all", "it all", "account", "popup", "dialog", "menu", "chat"];
-        if app.split_whitespace().count() <= 3 && !app.split_whitespace().any(|w| bad.contains(&w)) {
+        // Things inside an app ("close this bubble", "close the popup", "close the sidebar"): the
+        // planner finds their close button. "this X" / "that X" points at the screen, not an app.
+        let bad = ["tab", "tabs", "file", "folder", "document", "door", "deal", "everything", "all", "it all", "account", "popup", "pop",
+            "dialog", "menu", "chat", "bubble", "banner", "notification", "notifications", "panel", "sidebar", "side", "box", "modal",
+            "overlay", "tooltip", "toast", "ad", "ads", "message", "prompt", "sheet", "drawer", "card", "frame", "layer", "shape",
+            "selection", "page", "section", "image", "picture", "video", "player", "thing", "one", "ones", "warning", "error",
+            "alert", "offer", "cookie", "cookies", "survey", "form", "search", "bar", "toolbar", "pane", "preview", "tip", "tips"];
+        let deictic = ["this", "that", "these", "those", "the"].iter().any(|d| app.starts_with(&format!("{d} ")));
+        if app.split_whitespace().count() <= 3 && !app.split_whitespace().any(|w| bad.contains(&w)) && !deictic {
             let all = matches!(&c[1], "quit" | "exit") || c.get(3).is_some_and(|m| m.as_str() == "windows" || m.as_str() == "completely") || s.contains(" all ");
             return Some(Reflex::Close { app: window_words(app), all });
         }
@@ -476,6 +497,12 @@ fn keys(s: &str) -> Option<Reflex> {
             (r"^select\s+(?:all|everything)$", "ctrl+a"),
             (r"^(?:take|grab|capture)\s+(?:a\s+)?(?:screenshot|screen shot|snip|screen grab)$|^screenshot$", "win+shift+s"),
             (r"^(?:save|save (?:it|this|the file|this file))$", "ctrl+s"),
+            (r"^(?:(?:press|hit|tap|push)\s+)?(?:the\s+)?(?:enter|return)(?:\s+key)?$", "enter"),
+            (r"^(?:(?:press|hit|tap|push)\s+)?(?:the\s+)?(?:escape|esc)(?:\s+key)?$", "escape"),
+            (r"^(?:press|hit|tap)\s+(?:the\s+)?(?:space|spacebar|space bar)(?:\s+key)?$", "space"),
+            (r"^(?:press|hit|tap)\s+(?:the\s+)?tab(?:\s+key)?$", "tab"),
+            (r"^(?:press|hit|tap)\s+(?:the\s+)?backspace(?:\s+key)?$", "backspace"),
+            (r"^(?:show|go to)\s+(?:the\s+)?desktop$|^minimi[sz]e\s+(?:everything|all|all (?:the\s+)?windows)$", "win+d"),
         ]
         .into_iter()
         .map(|(p, k)| (re(p), k))
@@ -554,6 +581,57 @@ fn pats() -> &'static Patterns {
         prev: re(r"^(?:previous|prev|last|back)(?:\s+(?:the\s+)?(?:track|song))?$|^play (?:the )?previous (?:track|song)$"),
         window: re(r"^(minimi[sz]e|maximi[sz]e|restore)(?:\s+(?:this|the|current|that))?(?:\s+window)?$"),
     })
+}
+
+/// Verbs a new step of a spoken series starts with ("open Paint and then draw a house").
+const STEP_VERBS: &[&str] = &["open", "launch", "start", "close", "quit", "exit", "go", "switch", "search", "play", "pause",
+    "resume", "type", "write", "press", "hit", "click", "tap", "select", "scroll", "zoom", "minimize", "minimise", "maximize",
+    "maximise", "mute", "unmute", "volume", "turn", "take", "save", "copy", "paste", "undo", "redo", "refresh", "reload",
+    "move", "put", "snap", "draw", "create", "make", "add", "set", "change", "show", "find", "navigate", "visit", "send",
+    "compose", "reply", "delete", "remove", "clear", "rename", "align", "new", "skip", "next", "previous"];
+
+/// Split a spoken series into its steps: "open Paint and then draw a house" -> ["open Paint",
+/// "draw a house"]; "close it, then open Chrome" -> ["close it", "open Chrome"]. A split happens
+/// only where the next part starts with an action word, so "search for salt and pepper" and
+/// "draw a house, a tree and a garden" stay whole. One step: a vec of one.
+pub fn split_series(intent: &str) -> Vec<String> {
+    let text = intent.trim().trim_end_matches(['.', '!']);
+    // Cut points: ", then", "and then", "then", "and", "after that", "next", ";" and sentence ends.
+    let lower = text.to_lowercase();
+    let mut cuts: Vec<(usize, usize)> = vec![]; // (start of separator, start of next part)
+    let seps = [", and then ", " and then ", ", then ", "; then ", ". then ", " then ", ", and ", " and ", "; ", ". ", ", after that ", " after that ", " and after that "];
+    let mut i = 0;
+    while i < lower.len() {
+        let mut hit = None;
+        for sep in seps {
+            if lower[i..].starts_with(sep) {
+                hit = Some(sep.len());
+                break;
+            }
+        }
+        if let Some(n) = hit {
+            let next = &lower[i + n..];
+            let first = next.split(|c: char| !c.is_alphanumeric() && c != '\'').find(|w| !w.is_empty()).unwrap_or("");
+            if STEP_VERBS.contains(&first) {
+                cuts.push((i, i + n));
+                i += n;
+                continue;
+            }
+        }
+        i += lower[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    let mut out = vec![];
+    let mut from = 0;
+    for (a, b) in cuts {
+        out.push(text[from..a].trim().trim_end_matches(',').trim().to_string());
+        from = b;
+    }
+    out.push(text[from..].trim().to_string());
+    out.retain(|p| !p.is_empty());
+    if out.len() < 2 {
+        return vec![intent.trim().to_string()];
+    }
+    out
 }
 
 /// Words that mean the intent is more than one simple action.
@@ -780,5 +858,79 @@ mod tests {
         assert_eq!(parse("open a new tab"), Some(Reflex::NewTab));
         assert_eq!(parse("open the frobnicator settings"), None);
         assert_eq!(parse("up"), None);
+    }
+
+    /// "Close" in all the ways people say it: the window on top, an app by name (even misheard),
+    /// a tab, things inside an app (for the planner), everything.
+    #[test]
+    fn closing() {
+        let top = Some(Reflex::Close { app: None, all: false });
+        for s in ["close it", "Close it.", "close this", "close that", "close", "close the window", "close this window", "close the app",
+            "close this app", "close the top one", "close the top window", "close the top app", "close the one on top", "close the front window",
+            "close whatever is on top", "close the app on top", "close the current window", "close the active window", "close it down", "quit it",
+            "close this one", "close the focused window", "shut it"] {
+            assert_eq!(parse(s), top, "{s}");
+        }
+        for s in ["close the tab", "close this tab", "close tab", "close the stab", "close tap", "close the current tab"] {
+            assert_eq!(parse(s), Some(Reflex::CloseTab), "{s}");
+        }
+        let app = |a: &str, all: bool| Some(Reflex::Close { app: Some(a.into()), all });
+        assert_eq!(parse("close chrome"), app("chrome", false));
+        assert_eq!(parse("close the chrome window"), app("chrome", false));
+        assert_eq!(parse("close paint"), app("paint", false));
+        assert_eq!(parse("quit chrome"), app("chrome", true));
+        assert_eq!(parse("close all chrome windows"), app("chrome", true));
+        // Inside an app: the planner finds the close button.
+        for s in ["close this bubble", "close the popup", "close this pop up", "close the dialog", "close the sidebar", "close the notification",
+            "close that banner", "close the menu", "close the chat", "close this file", "close the one behind it", "close the ad", "close the cookie banner",
+            "close this frame", "close the search bar", "close the preview"] {
+            assert_eq!(parse(s), None, "{s}");
+        }
+        for s in ["close everything", "close all windows", "close all the apps", "close all", "quit everything", "close all of them", "close every window"] {
+            assert_eq!(parse(s), Some(Reflex::CloseAll { keep_top: false }), "{s}");
+        }
+        for s in ["close the other windows", "close the others", "close all other windows", "close everything else", "close everything except this",
+            "close all but this one", "close the rest"] {
+            assert_eq!(parse(s), Some(Reflex::CloseAll { keep_top: true }), "{s}");
+        }
+    }
+
+    #[test]
+    fn keys() {
+        let k = |key: &'static str| Some(Reflex::Nav { key, times: 1 });
+        assert_eq!(parse("enter"), k("enter"));
+        assert_eq!(parse("Enter."), k("enter"));
+        assert_eq!(parse("press enter"), k("enter"));
+        assert_eq!(parse("hit return"), k("enter"));
+        assert_eq!(parse("escape"), k("escape"));
+        assert_eq!(parse("press esc"), k("escape"));
+        assert_eq!(parse("press tab"), k("tab"));
+        assert_eq!(parse("press space"), k("space"));
+        assert_eq!(parse("show desktop"), k("win+d"));
+        assert_eq!(parse("minimize everything"), k("win+d"));
+        assert_eq!(parse("enter the password"), None);
+    }
+
+    #[test]
+    fn series() {
+        assert_eq!(split_series("close it and open paint"), ["close it", "open paint"]);
+        assert_eq!(split_series("open notepad, then type hello"), ["open notepad", "type hello"]);
+        assert_eq!(split_series("open paint and then draw a house"), ["open paint", "draw a house"]);
+        assert_eq!(split_series("Open Chrome. Go to Gmail. Compose."), ["Open Chrome", "Go to Gmail", "Compose"]);
+        assert_eq!(split_series("go to drafts and create new draft"), ["go to drafts", "create new draft"]);
+        assert_eq!(split_series("clear that message and type hello"), ["clear that message", "type hello"]);
+        assert_eq!(split_series("open chrome then new tab then go to youtube"), ["open chrome", "new tab", "go to youtube"]);
+        // One step: "and" inside the thing.
+        assert_eq!(split_series("search for salt and pepper"), ["search for salt and pepper"]);
+        assert_eq!(split_series("draw a house, tree and garden"), ["draw a house, tree and garden"]);
+        assert_eq!(split_series("remove everything apart from the circle and the status bar"), ["remove everything apart from the circle and the status bar"]);
+        assert_eq!(split_series("send hi to pavan and ravi"), ["send hi to pavan and ravi"]);
+        assert_eq!(split_series("open paint"), ["open paint"]);
+        // The simple lead steps: these run without the planner.
+        let lead = |s: &str| split_series(s).iter().take_while(|p| parse(p).is_some()).count();
+        assert_eq!(lead("close it and open paint"), 2);
+        assert_eq!(lead("open notepad and type hello"), 1);
+        assert_eq!(lead("draw a circle and open paint"), 0);
+        assert_eq!(lead("open chrome then new tab then go to youtube"), 3);
     }
 }

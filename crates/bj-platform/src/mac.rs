@@ -846,7 +846,7 @@ impl MacPlatform {
     }
 
     fn is_terminal(&self, w: &WindowInfo) -> bool {
-        let excluded = std::env::var("BJ_EXCLUDE_PROCESSES").unwrap_or_else(|_| "Claude".into());
+        let excluded = std::env::var("BJ_EXCLUDE_PROCESSES").unwrap_or_default();
         self.own_pids.contains(&w.pid)
             || excluded.split(',').any(|p| !p.trim().is_empty() && w.process.eq_ignore_ascii_case(p.trim()))
             || TERMINAL_APPS.iter().any(|t| w.process.eq_ignore_ascii_case(t))

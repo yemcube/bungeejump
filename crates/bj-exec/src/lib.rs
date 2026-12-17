@@ -176,6 +176,33 @@ fn run_command_in(
         }
     }
     let mut simple = reflex::parse(intent);
+    // A spoken series ("close it and open Paint", "open Notepad, then type hello"): the leading steps
+    // that are simple commands run on their own, with no model call; whatever follows goes to the
+    // planner as one request (it may point back: "...and align that to the top").
+    if simple.is_none() {
+        let parts = reflex::split_series(intent);
+        let lead = parts.iter().take_while(|p| reflex::parse(p).is_some()).count();
+        if parts.len() > 1 && lead > 0 {
+            ex.trace.ev("series", json!({ "steps": parts, "simple": lead }));
+            let mut route = "simple";
+            for (k, part) in parts[..lead].iter().enumerate() {
+                let (out, r) = run_command_in(ex, part, t_submit, planner.clone(), if k == 0 { target.clone() } else { None })?;
+                ex.did.push(format!("{part} ({})", if matches!(out, Outcome::Done) { "done" } else { "not done" }));
+                if !matches!(out, Outcome::Done) {
+                    return Ok((out, r));
+                }
+                route = r;
+                // Let a window that just opened take the front before the next step looks.
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if lead == parts.len() {
+                ex.route = route;
+                return Ok((Outcome::Done, route));
+            }
+            let rest = parts[lead..].join(", then ");
+            return run_command_in(ex, &rest, Instant::now(), planner, None);
+        }
+    }
     // "open X": an installed app, else a website, else a near name to offer, else the planner.
     if let Some(reflex::Reflex::Open(name)) = &simple {
         match route_open(ex.p, name) {
@@ -215,6 +242,24 @@ fn run_command_in(
     };
     let out = ex.run_intent(pl, intent, target)?;
     Ok((out, ex.route))
+}
+
+/// Names the user said "no" to this session ("open cloud" -> "Did you mean Cloudflare?" -> no):
+/// not offered again for that word.
+static REJECTED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The user said no to `suggestion` for `heard`.
+pub fn reject_suggestion(heard: &str, suggestion: &str) {
+    let k = (bj_platform::names::normalize(heard), suggestion.to_lowercase());
+    let mut r = REJECTED.lock().unwrap();
+    if !r.contains(&k) {
+        r.push(k);
+    }
+}
+
+fn rejected(heard: &str, suggestion: &str) -> bool {
+    let k = (bj_platform::names::normalize(heard), suggestion.to_lowercase());
+    REJECTED.lock().unwrap().contains(&k)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -259,7 +304,7 @@ pub fn route_open(p: &mut dyn Platform, name: &str) -> OpenRoute {
     match pick {
         // A near name is offered only for a short name that was probably misheard ("jim" ->
         // Gmail); a longer phrase is a task for the planner, not a misspelt app.
-        Some((s, sc)) if sc >= MAYBE && name.split_whitespace().count() <= 2 => OpenRoute::Suggest(s.to_string()),
+        Some((s, sc)) if sc >= MAYBE && name.split_whitespace().count() <= 2 && !rejected(name, s) => OpenRoute::Suggest(s.to_string()),
         _ => OpenRoute::Unknown,
     }
 }
@@ -1440,6 +1485,34 @@ impl<'a> Executor<'a> {
         Ok(format!("switched to the “{}” tab", short(&t.title, 50)))
     }
 
+    /// Open windows of the app whose name sounds like `name` (topmost first): matched against the
+    /// process name ("chrome"), the app part of the title ("Google Chrome") and the whole title.
+    fn windows_like(&mut self, name: &str) -> Result<Vec<WindowInfo>> {
+        use bj_platform::names::{score, SURE};
+        let wins = self.p.windows()?;
+        let me = std::process::id();
+        // The app a window belongs to, as the name that matched: its process, or the app part of
+        // its title. Several apps can share one process (web apps in Chrome, Store apps), so the
+        // windows to close are the ones with the same matching key, not the same process.
+        let stem = |w: &WindowInfo| w.process.to_lowercase().trim_end_matches(".exe").to_string();
+        let tail = |w: &WindowInfo| w.title.rsplit(" - ").next().unwrap_or("").to_lowercase();
+        let fit = |w: &WindowInfo| -> (f32, bool) {
+            let (sp, st) = (score(name, &stem(w)), score(name, &tail(w)).max(score(name, &w.title)));
+            if st >= sp { (st, true) } else { (sp, false) }
+        };
+        let best = wins.iter().filter(|w| w.pid != me).map(|w| (fit(w), w)).fold(None, |acc: Option<((f32, bool), &WindowInfo)>, x| match acc {
+            Some(a) if a.0 .0 >= x.0 .0 => Some(a),
+            _ => Some(x),
+        });
+        Ok(match best {
+            Some(((sc, by_title), b)) if sc >= SURE => {
+                let key = if by_title { tail(b) } else { stem(b) };
+                wins.iter().filter(|w| w.pid != me && (if by_title { tail(w) } else { stem(w) }) == key).cloned().collect()
+            }
+            _ => vec![],
+        })
+    }
+
     pub fn run_reflex(&mut self, r: &reflex::Reflex, intent: &str, target: Option<WindowInfo>, t_submit: Instant) -> Result<Outcome> {
         use reflex::Reflex;
         self.route = "simple";
@@ -1531,15 +1604,28 @@ impl<'a> Executor<'a> {
                 }
                 Reflex::Close { app, all } => {
                     let wins = match app {
+                        // The window in front: the topmost app window (never bungeejump's own or
+                        // the taskbar; the GUI passes the window that was in front before it).
                         None => vec![match target.clone() {
                             Some(w) => w,
                             None => self.p.target_window()?,
                         }],
                         Some(a) => {
-                            let v = self.p.app_windows(a)?;
+                            let mut v = self.p.app_windows(a)?;
                             if v.is_empty() {
-                                bail!("no {a} window is open");
+                                // Heard a little wrong ("close crome", "close cloud"): the open app
+                                // whose name sounds like it.
+                                v = self.windows_like(a)?;
                             }
+                            if v.is_empty() {
+                                use bj_platform::names::{best, SURE};
+                                let apps = self.p.apps();
+                                if best(a, apps.iter().map(|x| x.name.as_str())).is_some_and(|(_, sc)| sc >= SURE) {
+                                    bail!("{a} isn't open");
+                                }
+                                bail!("{NEED_AI}no {a} window is open");
+                            }
+                            // Windows come topmost first: "close Chrome" closes the Chrome window on top.
                             if *all { v } else { v.into_iter().take(1).collect() }
                         }
                     };
@@ -1549,6 +1635,41 @@ impl<'a> Executor<'a> {
                         self.p.close_window(w)?;
                     }
                     Ok(format!("closed {}", wins.iter().map(|w| format!("\"{}\"", w.title)).collect::<Vec<_>>().join(", ")))
+                }
+                Reflex::CloseAll { keep_top } => {
+                    let top = match target.clone() {
+                        Some(w) => Some(w),
+                        None => self.p.target_window().ok(),
+                    };
+                    let me = std::process::id();
+                    let mut wins: Vec<WindowInfo> = self.p.windows()?.into_iter().filter(|w| w.pid != me && !w.title.is_empty()).collect();
+                    if *keep_top {
+                        let keep = top.as_ref().map(|t| t.handle).unwrap_or(0);
+                        wins.retain(|w| w.handle != keep);
+                    }
+                    if wins.is_empty() {
+                        return Ok(if *keep_top { "no other window is open".into() } else { "no window is open".into() });
+                    }
+                    let mut names: Vec<String> = wins.iter().map(|w| short(&w.title, 30)).take(5).collect();
+                    if wins.len() > 5 {
+                        names.push(format!("{} more", wins.len() - 5));
+                    }
+                    let what = format!("close {} window{} ({})", wins.len(), if wins.len() == 1 { "" } else { "s" }, names.join(", "));
+                    if !self.ask_user(&what) {
+                        bail!("user declined: {what}");
+                    }
+                    first(self);
+                    let mut closed = 0;
+                    let mut failed = vec![];
+                    for w in &wins {
+                        self.progress(&format!("close “{}”", short(&w.title, 40)));
+                        match self.p.close_window(w) {
+                            Ok(()) => closed += 1,
+                            Err(e) => failed.push(format!("{}: {e:#}", short(&w.title, 30))),
+                        }
+                    }
+                    self.trace.ev("close_all", json!({ "closed": closed, "failed": failed }));
+                    Ok(format!("closed {closed} of {} windows{}", wins.len(), if failed.is_empty() { String::new() } else { format!(" (not: {})", failed.join("; ")) }))
                 }
                 Reflex::NewTab => {
                     let w = match target.clone().filter(|w| is_browser(&w.process)) {
@@ -2569,6 +2690,16 @@ mod safety_tests {
         for no in ["open camera app", "draw a camera icon", "take a screenshot", "how many views does this video have", "add a camera to the scene"] {
             assert!(!wants_camera(no), "{no}");
         }
+    }
+
+    #[test]
+    fn said_no_to_a_suggestion() {
+        assert!(!rejected("cloud", "Cloudflare One Client"));
+        reject_suggestion("Cloud", "Cloudflare One Client");
+        assert!(rejected("cloud", "Cloudflare One Client"));
+        assert!(rejected("the cloud", "cloudflare one client"));
+        assert!(!rejected("cloud", "Claude"));
+        assert!(!rejected("crome", "Cloudflare One Client"));
     }
 
     #[test]

@@ -29,6 +29,11 @@ mod mcp;
 
 fn main() {
     let _ = T_SUBMIT.set(Instant::now());
+    // `bj` is usually run from Claude's own terminal: never act on the Claude app from here unless
+    // asked to (BJ_EXCLUDE_PROCESSES= to allow it).
+    if std::env::var_os("BJ_EXCLUDE_PROCESSES").is_none() {
+        std::env::set_var("BJ_EXCLUDE_PROCESSES", if cfg!(target_os = "macos") { "Claude" } else { "Claude.exe" });
+    }
     if let Err(e) = real_main() {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -120,6 +125,8 @@ fn real_main() -> Result<()> {
     let yes = flag(&mut args, "--yes");
     let quiet = flag(&mut args, "--quiet");
     let no_reflex = flag(&mut args, "--no-reflex");
+    // Route the request exactly as the app does (series, app names, close), for tests.
+    let as_app = flag(&mut args, "--app");
     let as_intent = opt(&mut args, "--intent");
     let title = opt(&mut args, "--title");
     let delay = opt(&mut args, "--delay").and_then(|d| d.parse::<u64>().ok());
@@ -287,6 +294,27 @@ fn real_main() -> Result<()> {
                         s.input_tokens, s.cache_read, s.cache_write, s.output_tokens),
                     bj_brain::PlanEvent::Failed(e) => bail!("planner failed: {e}"),
                 }
+            }
+        }
+        _ if as_app => {
+            let intent = args.join(" ");
+            watchdog(opts.max_time);
+            let start = match title.as_deref() {
+                Some(t) => Some(pick_window(p.as_mut(), Some(t))?),
+                None => None,
+            };
+            let planner = bj_brain::planner_from_env().ok();
+            let t_submit = *T_SUBMIT.get().unwrap();
+            let (out, route) = bj_exec::run_command(p.as_mut(), &intent, t_submit, planner, confirm_on_console(), start, opts)?;
+            let ms = t_submit.elapsed().as_secs_f64() * 1e3;
+            if let Some(path) = bj_exec::last_trace() {
+                eprintln!("[trace {}]", path.display());
+            }
+            match out {
+                Outcome::Done => eprintln!("DONE in {ms:.0} ms (route {route})"),
+                Outcome::Asked(q) => eprintln!("QUESTION ({route}): {q}"),
+                Outcome::Failed(r) => bail!("FAILED after {ms:.0} ms ({route}): {r}"),
+                Outcome::Killed => bail!("KILLED by user"),
             }
         }
         _ => {

@@ -97,3 +97,27 @@ mod tests {
         assert_eq!(ignored_text("so yesterday I was telling my friend about the movie we saw last week"), json!("(14 words, not kept)"));
     }
 }
+
+/// Apps and sites the user opened by voice before ("open Figma" -> "Figma"), most used first: spelling
+/// hints for speech recognition, so their names come out right.
+pub fn opened_names(max: usize) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path()) else { return vec![] };
+    let mut count: std::collections::HashMap<String, (usize, String)> = Default::default();
+    for line in text.lines().rev().take(20_000) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v["ev"] != "heard" || v["kind"] != "command" {
+            continue;
+        }
+        let said = v["text"].as_str().unwrap_or("").trim().trim_end_matches(['.', '!', '?']);
+        let Some(name) = said.strip_prefix("Open ").or_else(|| said.strip_prefix("open ")) else { continue };
+        let name = name.trim();
+        if name.is_empty() || name.split_whitespace().count() > 2 || !name.chars().next().is_some_and(|c| c.is_uppercase()) {
+            continue;
+        }
+        let e = count.entry(name.to_lowercase()).or_insert((0, name.to_string()));
+        e.0 += 1;
+    }
+    let mut v: Vec<(usize, String)> = count.into_values().filter(|(n, _)| *n >= 2).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().take(max).map(|(_, n)| n).collect()
+}

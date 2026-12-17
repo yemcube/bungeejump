@@ -129,7 +129,9 @@ impl WinPlatform {
     }
 
     fn is_terminal(&self, w: &WindowInfo) -> bool {
-        let excluded = std::env::var("BJ_EXCLUDE_PROCESSES").unwrap_or_else(|_| "Claude.exe".into());
+        // Processes never to act on. The `bj` command line adds Claude.exe (it is usually run from
+        // there); the app leaves Claude alone only when told to.
+        let excluded = std::env::var("BJ_EXCLUDE_PROCESSES").unwrap_or_default();
         self.own_pids.contains(&w.pid)
             || excluded.split(',').any(|p| !p.trim().is_empty() && w.process.eq_ignore_ascii_case(p.trim()))
             || w.class == "CASCADIA_HOSTING_WINDOW_CLASS"
@@ -138,6 +140,27 @@ impl WinPlatform {
             // Never act on bungeejump itself (another instance, or the CLI's console).
             || w.process.to_ascii_lowercase().starts_with("bungeejump")
             || w.process.eq_ignore_ascii_case("bj.exe")
+    }
+
+    /// Windows' own furniture: taskbar, desktop, Start, search, notifications, task view, the touch
+    /// keyboard. Never "the window in front" and never closed (closing the taskbar asks to shut down).
+    fn is_shell(w: &WindowInfo) -> bool {
+        const CLASSES: &[&str] = &["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow",
+            "XamlExplorerHostIslandWindow", "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow", "MultitaskingViewFrame",
+            "ForegroundStaging", "TaskListThumbnailWnd", "Shell_InputSwitchTopLevelWindow", "#32768"];
+        const PROCS: &[&str] = &["ShellExperienceHost.exe", "StartMenuExperienceHost.exe", "SearchHost.exe", "SearchApp.exe",
+            "TextInputHost.exe", "LockApp.exe", "ShellHost.exe"];
+        CLASSES.contains(&w.class.as_str()) || PROCS.iter().any(|p| w.process.eq_ignore_ascii_case(p))
+    }
+
+    /// Tests only: `BJ_TEST_ONLY_PIDS` lists the processes a test may touch; any other window is refused.
+    fn test_guard(w: &WindowInfo) -> Result<()> {
+        if let Ok(v) = std::env::var("BJ_TEST_ONLY_PIDS") {
+            if !v.split(',').filter_map(|x| x.trim().parse::<u32>().ok()).any(|p| p == w.pid) {
+                bail!("test guard: \"{}\" ({}, pid {}) is not a test window", w.title, w.process, w.pid);
+            }
+        }
+        Ok(())
     }
 
     /// Candidate roots for live queries: foreground window, then other windows of its process.
@@ -450,9 +473,13 @@ impl WinPlatform {
 impl Platform for WinPlatform {
     fn target_window(&mut self) -> Result<WindowInfo> {
         let fg = self.foreground_window()?;
-        if !self.is_terminal(&fg) {
+        // An invisible foreground (a hidden owner window that got the focus back when its last
+        // window closed) is not "in front" either.
+        let shown = unsafe { IsWindowVisible(HWND(fg.handle as *mut _)).as_bool() };
+        if shown && !self.is_terminal(&fg) && !Self::is_shell(&fg) && !fg.title.is_empty() && Self::test_guard(&fg).is_ok() {
             return Ok(fg);
         }
+        // The taskbar, desktop or a console is in front: the topmost real app window under it.
         self.windows()?.into_iter().find(|w| !self.is_terminal(w)).ok_or_else(|| anyhow!("no target window"))
     }
 
@@ -467,11 +494,12 @@ impl Platform for WinPlatform {
     fn windows(&mut self) -> Result<Vec<WindowInfo>> {
         Ok(self.enum_windows(true)
             .into_iter()
-            .filter(|w| !self.is_terminal(w) && w.class != "Progman" && w.class != "Shell_TrayWnd")
+            .filter(|w| !self.is_terminal(w) && !Self::is_shell(w) && Self::test_guard(w).is_ok())
             .collect())
     }
 
     fn activate(&mut self, w: &WindowInfo) -> Result<()> {
+        Self::test_guard(w)?;
         if BACKGROUND.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(()); // leave the user's foreground window alone
         }
@@ -835,6 +863,10 @@ impl Platform for WinPlatform {
         if parts.is_empty() {
             bail!("empty key chord");
         }
+        if std::env::var_os("BJ_TEST_ONLY_PIDS").is_some() {
+            let fg = self.foreground_window()?;
+            Self::test_guard(&fg)?;
+        }
         let mut vks = vec![];
         for p in &parts {
             vks.push(vk_for(p).ok_or_else(|| anyhow!("unknown key {p:?}"))?);
@@ -1052,6 +1084,10 @@ impl Platform for WinPlatform {
         if w.pid == std::process::id() {
             bail!("that is bungeejump's own window");
         }
+        if Self::is_shell(w) {
+            bail!("that is part of Windows ({}), not an app window", w.class);
+        }
+        Self::test_guard(w)?;
         let h = HWND(w.handle as *mut _);
         unsafe {
             if !IsWindow(Some(h)).as_bool() {
@@ -1064,6 +1100,7 @@ impl Platform for WinPlatform {
     }
 
     fn place_window(&mut self, w: &WindowInfo, place: &str) -> Result<()> {
+        Self::test_guard(w)?;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS;
         use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
@@ -2243,7 +2280,9 @@ pub mod apps {
     }
 
     pub fn launch(a: &App) -> Result<()> {
-        if a.id.contains('\\') || a.id.contains(':') && a.id.len() > 2 && a.id.as_bytes()[1] == b':' {
+        // "{6D809377-...}\\Cloudflare\\...exe": a path under a known folder, which only the Apps folder
+        // can open; plain paths ("C:\\...") open directly.
+        if !a.id.starts_with('{') && (a.id.contains('\\') || a.id.contains(':') && a.id.len() > 2 && a.id.as_bytes()[1] == b':') {
             shell_open(&a.id, None)
         } else {
             shell_open("explorer.exe", Some(&format!("shell:AppsFolder\\{}", a.id)))
@@ -2270,5 +2309,22 @@ pub mod apps {
             bail!("cannot open {file}");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+    #[test]
+    fn windows_furniture_is_never_the_front_app() {
+        let w = |class: &str, process: &str| WindowInfo { handle: 1, title: "x".into(), class: class.into(), pid: 1, process: process.into() };
+        for (c, p) in [("Shell_TrayWnd", "explorer.exe"), ("Shell_SecondaryTrayWnd", "explorer.exe"), ("Progman", "explorer.exe"),
+            ("WorkerW", "explorer.exe"), ("Windows.UI.Core.CoreWindow", "SearchHost.exe"), ("XamlExplorerHostIslandWindow", "explorer.exe"),
+            ("Windows.UI.Core.CoreWindow", "StartMenuExperienceHost.exe"), ("x", "ShellExperienceHost.exe"), ("x", "TextInputHost.exe")] {
+            assert!(WinPlatform::is_shell(&w(c, p)), "{c} {p}");
+        }
+        for (c, p) in [("Chrome_WidgetWin_1", "chrome.exe"), ("CabinetWClass", "explorer.exe"), ("Notepad", "notepad.exe"), ("TkTopLevel", "python.exe")] {
+            assert!(!WinPlatform::is_shell(&w(c, p)), "{c} {p}");
+        }
     }
 }

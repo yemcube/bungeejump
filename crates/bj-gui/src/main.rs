@@ -455,6 +455,8 @@ impl App {
             ptt: Mutex::new(None),
             cancel_below: Default::default(),
             steer: Default::default(),
+            front: Mutex::new(None),
+            active: Default::default(),
         });
         // A click on the on-screen question's Yes or No answers it.
         {
@@ -474,6 +476,7 @@ impl App {
         agent::set_takeover(settings.takeover);
         agent::spawn_agent(shared.clone(), jrx);
         agent::spawn_hotkey(shared.clone());
+        agent::spawn_front_tracker(shared.clone());
         agent::spawn_talk(shared.clone());
         bj_platform::talk::set_key(settings.talk_key);
         let (tray_tx, tray_rx) = std::sync::mpsc::channel();

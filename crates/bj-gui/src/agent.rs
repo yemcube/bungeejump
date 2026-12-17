@@ -173,6 +173,11 @@ pub struct Shared {
     pub cancel_below: AtomicU64,
     /// What the user said while a task runs, for the planner ("no, the other one").
     pub steer: Mutex<Vec<String>>,
+    /// The last app window the user had in front (never bungeejump's own): what "close it" means
+    /// while bungeejump's window or a card has the focus.
+    pub front: Mutex<Option<WindowInfo>>,
+    /// Voice requests queued or running (id, words, when): a repeat of one is not queued twice.
+    pub active: Mutex<Vec<(u64, String, Instant)>>,
 }
 
 impl Shared {
@@ -338,15 +343,60 @@ fn platform() -> anyhow::Result<Box<dyn Platform>> {
     bj_platform::native()
 }
 
-/// The window the request is about: the foreground one, unless that is bungeejump itself, in
-/// which case the window that was in front before it.
-fn target_window(p: &mut dyn Platform) -> Option<WindowInfo> {
+/// The window the request is about: the one in front, unless that is bungeejump itself (its
+/// window or a card), in which case the app window the user had in front before it.
+fn target_window(p: &mut dyn Platform, shared: &Shared) -> Option<WindowInfo> {
     let me = std::process::id();
-    let fg = p.target_window().ok()?;
+    let fg = p.foreground_window().ok()?;
     if fg.pid != me {
-        return None; // the executor uses the foreground window itself
+        return None; // the executor uses the window in front itself (skipping the taskbar and consoles)
     }
-    p.windows().ok()?.into_iter().find(|w| w.pid != me && !w.title.is_empty())
+    let wins = p.windows().ok()?;
+    let last = shared.front.lock().unwrap().clone();
+    if let Some(w) = last.and_then(|l| wins.iter().find(|w| w.handle == l.handle).cloned()) {
+        return Some(w);
+    }
+    wins.into_iter().find(|w| w.pid != me && !w.title.is_empty())
+}
+
+/// Keep `Shared::front` up to date: the app window the user has in front, ignoring bungeejump's
+/// own windows, the taskbar, the desktop and consoles.
+pub fn spawn_front_tracker(shared: Arc<Shared>) {
+    std::thread::Builder::new()
+        .name("bj-front".into())
+        .spawn(move || {
+            let Ok(mut p) = platform() else { return };
+            let me = std::process::id();
+            loop {
+                if let (Ok(fg), Ok(t)) = (p.foreground_window(), p.target_window()) {
+                    // target_window() is the foreground itself only when that is a real app window.
+                    if fg.handle == t.handle && fg.pid != me {
+                        let mut f = shared.front.lock().unwrap();
+                        if f.as_ref().map(|x| (x.handle, &x.title)) != Some((fg.handle, &fg.title)) {
+                            *f = Some(fg);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })
+        .expect("spawn front tracker");
+}
+
+/// Two requests say the same thing ("align the status bar to the top" twice, the second with
+/// "here"): same words once fillers are left out.
+pub fn same_request(a: &str, b: &str) -> bool {
+    const FILL: &[&str] = &["the", "a", "an", "to", "in", "on", "of", "for", "here", "now", "please", "it", "this", "that", "again", "just", "and", "there"];
+    let words = |s: &str| -> std::collections::BTreeSet<String> {
+        bj_voice::norm(s).split(' ').filter(|w| !w.is_empty() && !FILL.contains(w)).map(String::from).collect()
+    };
+    let (x, y) = (words(a), words(b));
+    if x.is_empty() || y.is_empty() {
+        return false;
+    }
+    let inter = x.intersection(&y).count() as f32;
+    let union = x.union(&y).count() as f32;
+    inter / union >= 0.75
 }
 
 /// A failure reason as one readable sentence (no error chains, ids or quotes of raw steps).
@@ -389,6 +439,7 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
             });
             for job in jobs {
                 if job.id < shared.cancel_below.load(Ordering::SeqCst) {
+                    shared.active.lock().unwrap().retain(|(i, _, _)| *i != job.id);
                     diary::write("dropped", json!({ "id": job.id, "why": "paused" }));
                     shared.send(Event::Finished { id: job.id, outcome: "Cancelled: paused".into(), ok: false, route: "", ms: 0 });
                     continue;
@@ -409,6 +460,7 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                     };
                     let ok = shared.ask(AskKind::Verify, &text, Duration::from_secs(10));
                     if !ok {
+                        shared.active.lock().unwrap().retain(|(i, _, _)| *i != job.id);
                         shared.busy.store(false, Ordering::SeqCst);
                         shared.send(Event::Finished { id: job.id, outcome: "Cancelled: not what you said".into(), ok: false, route: "", ms: 0 });
                         continue;
@@ -453,7 +505,7 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                     }),
                     ..Default::default()
                 };
-                let target = target_window(p.as_mut());
+                let target = target_window(p.as_mut(), &shared);
                 let aura = cfg.aura && cfg.mode == Mode::Act;
                 if aura {
                     bj_platform::overlay::working(true);
@@ -473,6 +525,11 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                             shared.send(Event::Step { id, text: intent.clone() });
                             res = bj_exec::run_command(p.as_mut(), &intent, Instant::now(), planner.clone(), confirm, target, opts);
                         } else {
+                            // Not offered again for these words this session: the next try goes to
+                            // the next likely name, or the planner.
+                            if let Some(bj_exec::reflex::Reflex::Open(heard)) = bj_exec::reflex::parse(&job.intent) {
+                                bj_exec::reject_suggestion(&heard, &name);
+                            }
                             res = Ok((Outcome::Failed("not what you meant".into()), "simple"));
                         }
                     }
@@ -517,6 +574,7 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                     }
                 };
                 shared.busy.store(false, Ordering::SeqCst);
+                shared.active.lock().unwrap().retain(|(i, _, _)| *i != job.id);
                 diary::write(
                     "result",
                     json!({ "id": job.id, "ok": ok, "outcome": outcome, "route": route, "ms": ms, "trace": bj_exec::last_trace().map(|p| p.display().to_string()) }),
@@ -592,6 +650,11 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
             lo.verify_below = 0.75;
             lo.live_captions = cfg.live_captions && bj_voice::GPU_BUILD;
             lo.language = cfg.language.clone();
+            // Spelling hints: the apps this user opens by voice, so their names come out right.
+            let names = diary::opened_names(12);
+            if !names.is_empty() {
+                lo.vocabulary = format!("Open {}.", names.join(", "));
+            }
             let mut follow_until: Option<Instant> = None;
             // Set after the microphone went away: keep trying to get it back.
             let mut reconnecting = false;
@@ -809,7 +872,25 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     }
                 };
                 follow_until = None;
+                // Words speech-to-text tends to get wrong ("charge gpt", "status quo", "new chart" in a
+                // chat app).
+                let front = shared.front.lock().unwrap().as_ref().map(|w| format!("{} {}", w.title, w.process)).unwrap_or_default();
+                let fixed = bj_voice::fix_heard(&cmd, &front);
+                if fixed != cmd {
+                    diary::write("fixed", json!({ "from": cmd, "to": fixed }));
+                }
+                let cmd = fixed;
                 shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
+                // Said again while the first is still queued or running (the user thought it was not
+                // heard): once is enough. Repeats of simple commands ("scroll down") are meant.
+                if bj_exec::reflex::parse(&cmd).is_none() && !keyed {
+                    let dup = shared.active.lock().unwrap().iter().any(|(_, a, at)| at.elapsed() < Duration::from_secs(45) && same_request(a, &cmd));
+                    if dup {
+                        diary::write("dropped", json!({ "why": "repeat", "intent": cmd }));
+                        shared.send(Event::Info(format!("Already on it: “{cmd}”")));
+                        continue;
+                    }
+                }
                 if shared.busy.load(Ordering::SeqCst) && task_running() && is_steer(&cmd) {
                     // A correction for the task in progress ("no, the other one", "up, up", "bigger"):
                     // the planner reads it at its next step instead of it waiting in the queue.
@@ -836,6 +917,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 };
                 beep();
                 let id = shared.id();
+                shared.active.lock().unwrap().push((id, cmd.clone(), Instant::now()));
                 shared.send(Event::VoiceJob { id, intent: cmd.clone(), heard_ms: t.latency.as_millis() as u32 });
                 let _ = jobs.send(Job { id, intent: cmd, t_submit: Instant::now() - t.latency, verify });
             }
@@ -1073,6 +1155,15 @@ mod tests {
         assert!(!starts_new_task("start by saying hello"));
         assert!(!starts_new_task("the second one"));
         assert!(!starts_new_task("stopwatch app is fine"));
+    }
+
+    #[test]
+    fn repeats_are_spotted() {
+        assert!(same_request("align the status bar to the top", "align the status bar to the top here"));
+        assert!(same_request("Create a new frame for iPhone.", "create new frame for iphone"));
+        assert!(!same_request("go to the second page", "go to the third page"));
+        assert!(!same_request("draw a circle", "draw a square"));
+        assert!(!same_request("open paint", "close paint"));
     }
 
     #[test]
