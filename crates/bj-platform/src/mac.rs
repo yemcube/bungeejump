@@ -1934,10 +1934,8 @@ impl Platform for MacPlatform {
         if paste {
             let read = move || -> Option<String> { field.as_ref().and_then(|f| attr_string(f, "AXValue")) };
             let before = read();
-            let landed = || match (&before, read()) {
-                (Some(b), Some(now)) => Some(now != *b),
-                _ => None,
-            };
+            let changed_at = std::cell::Cell::new(None);
+            let landed = || crate::paste_landed(text, &before, read(), &changed_at);
             match clipboard::paste_text(text, |chord| self.inject_keys(chord), landed) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.to_string().contains("did not appear") => return Err(e),

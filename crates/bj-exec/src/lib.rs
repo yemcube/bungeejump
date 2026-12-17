@@ -165,8 +165,16 @@ pub fn run_command(
             ex.progress(&format!("{intent} (a simple command; nothing was done in {} mode)", if ex.opts.mode == Mode::Guide { "guide" } else { "dry-run" }));
             return Ok((Outcome::Done, ex.route));
         }
-        let out = ex.run_reflex(&r, intent, target, t_submit)?;
-        return Ok((out, ex.route));
+        let out = ex.run_reflex(&r, intent, target.clone(), t_submit)?;
+        match (&out, &planner) {
+            // The rules could not place the name: let the planner look at the screen.
+            (o, Some(pl)) if needs_ai(o) => {
+                ex.trace.ev("reflex_to_ai", json!({ "why": format!("{o:?}") }));
+                let out = ex.run_intent(pl.clone(), intent, target)?;
+                return Ok((out, ex.route));
+            }
+            _ => return Ok((clean_need_ai(out), ex.route)),
+        }
     }
     let Some(pl) = planner else {
         return Ok((Outcome::Failed("this needs the AI planner, but no API key is set (ANTHROPIC_API_KEY in .env)".into()), "ai"));
@@ -369,23 +377,24 @@ impl<'a> Executor<'a> {
             None => self.p.foreground_window().ok(),
         };
         let wants_new = ["new tab", "new window", "another tab", "separate tab"].iter().any(|w| self.intent_lc.contains(w));
-        let reuse = here.filter(|w| {
-            !self.opts.background
-                && !wants_new
-                && is_browser(&w.process)
-                && browser.is_none_or(|b| browser_matches(b, &w.process))
-                && (blank_tab(&w.title) || on_site(&w.title, url))
-        });
-        if let Some(w) = reuse {
-            let full = if url.starts_with("http") || url.starts_with("mailto:") { url.to_string() } else { format!("https://{url}") };
-            self.trace.ev("open_url_same_tab", json!({ "window": w.title }));
+        let full = if url.starts_with("http") || url.starts_with("mailto:") { url.to_string() } else { format!("https://{url}") };
+        // The browser in front, when it is the one asked for (or none was named).
+        let front = here.filter(|w| !self.opts.background && is_browser(&w.process) && browser.is_none_or(|b| browser_matches(b, &w.process)));
+        if let Some(w) = front {
+            let same = !wants_new && (blank_tab(&w.title) || on_site(&w.title, url));
+            self.trace.ev(if same { "open_url_same_tab" } else { "open_url_new_tab_here" }, json!({ "window": w.title }));
             self.allowed_pids.insert(w.pid);
             self.p.activate(&w)?;
+            if !same {
+                // A new tab in this browser, not the system default browser (which may be another one).
+                self.p.inject_keys("ctrl+t")?;
+                std::thread::sleep(Duration::from_millis(250));
+            }
             self.p.inject_keys("ctrl+l")?;
             std::thread::sleep(Duration::from_millis(60));
             self.p.inject_text(&full)?;
             self.p.inject_keys("enter")?;
-            return Ok("same_tab");
+            return Ok(if same { "same_tab" } else { "new_tab_here" });
         }
         self.p.open_url(url, browser)?;
         if let Ok(w) = self.p.foreground_window() {
@@ -1038,6 +1047,19 @@ impl<'a> Executor<'a> {
     }
 
     pub fn wait_expect(&mut self, e: &Expect, timeout: Duration) -> Result<()> {
+        // A pattern the regex engine cannot run (look-ahead and the like) is the planner's mistake,
+        // not a failed step: counting it as one made the planner repeat a step that had worked
+        // (two Back presses for one "go back").
+        let pats: Vec<String> = match e {
+            Expect::Appears { name_re, .. } => name_re.iter().map(|r| format!("(?i){r}")).collect(),
+            Expect::Value { re, .. } => vec![re.clone()],
+            Expect::TitleRe(r) => vec![format!("(?i){r}")],
+            Expect::Gone(_) => vec![],
+        };
+        if let Some(bad) = pats.iter().find(|p| Regex::new(p).is_err()) {
+            self.trace.ev("expect_unchecked", json!({ "pattern": bad }));
+            return Ok(());
+        }
         match e {
             Expect::Appears { role, name_re } => {
                 let sel = Selector::Query {
@@ -1216,6 +1238,50 @@ impl<'a> Executor<'a> {
 
     /// Route R1: run a reflex intent with no model call. `t_submit` is when the intent was submitted
     /// (process start for the CLI), for time-to-first-action.
+    /// Every tab of the open browser windows (of one browser when named), read from each window's
+    /// tab strip. A window whose tabs cannot be read still counts as its front tab.
+    pub fn browser_tabs(&mut self, browser: Option<&str>) -> Result<Vec<TabInfo>> {
+        let me = std::process::id();
+        // BJ_BROWSER_PIDS (tests): only these browser processes, never the user's own browser.
+        let only: Option<Vec<u32>> = std::env::var("BJ_BROWSER_PIDS").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+        let wins: Vec<WindowInfo> = self.p.windows()?.into_iter()
+            .filter(|w| w.pid != me && is_browser(&w.process) && browser.is_none_or(|b| browser_matches(b, &w.process)))
+            .filter(|w| only.as_ref().is_none_or(|o| o.contains(&w.pid)))
+            .collect();
+        let mut out = vec![];
+        for w in wins {
+            let mut got = false;
+            if let Ok(snap) = self.p.snapshot(&w) {
+                for n in &snap.nodes {
+                    if bj_platform::neutral_role(&n.role) == "tabitem" && !n.name.trim().is_empty() {
+                        out.push(TabInfo { window: w.clone(), title: n.name.clone() });
+                        got = true;
+                    }
+                }
+            }
+            if !got {
+                out.push(TabInfo { window: w.clone(), title: page_title(&w.title) });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Bring the tab's window forward and select the tab.
+    pub fn switch_tab(&mut self, t: &TabInfo) -> Result<String> {
+        self.p.activate(&t.window)?;
+        self.allowed_pids.insert(t.window.pid);
+        if page_title(&t.window.title) == page_title(&t.title) {
+            return Ok(format!("switched to “{}”", t.title));
+        }
+        let snap = self.p.snapshot(&t.window)?;
+        let i = snap.nodes.iter().position(|n| bj_platform::neutral_role(&n.role) == "tabitem" && n.name == t.title)
+            .ok_or_else(|| anyhow!("the “{}” tab went away", t.title))?;
+        let el = self.p.resolve(&Selector::Index(i), Duration::from_millis(300))?;
+        self.p.perform(el, &Action::Press)?;
+        self.trace.ev("switch_tab", json!({ "tab": t.title }));
+        Ok(format!("switched to the “{}” tab", short(&t.title, 50)))
+    }
+
     pub fn run_reflex(&mut self, r: &reflex::Reflex, intent: &str, target: Option<WindowInfo>, t_submit: Instant) -> Result<Outcome> {
         use reflex::Reflex;
         self.route = "simple";
@@ -1229,24 +1295,42 @@ impl<'a> Executor<'a> {
             match r {
                 Reflex::Open(app) => {
                     first(self);
-                    self.p.launch(app)?;
-                    Ok(format!("opened {app}"))
+                    match self.p.launch(app) {
+                        Ok(_) => Ok(format!("opened {app}")),
+                        // The app index named it but it would not start: the website, else the planner.
+                        Err(e) if format!("{e:#}").contains("no installed app") => match reflex::site(app) {
+                            Some(url) => {
+                                self.open_url_smart(url, None, target.clone())?;
+                                Ok(format!("opened {url}"))
+                            }
+                            None => bail!("{NEED_AI}no app or website called “{app}”"),
+                        },
+                        Err(e) => Err(e),
+                    }
                 }
                 Reflex::SwitchTo(app) => {
                     first(self);
                     match self.p.switch_to(app)? {
                         Some(w) => Ok(format!("switched to \"{}\"", w.title)),
-                        None => match route_open(self.p, app) {
-                            OpenRoute::Url(url) => {
-                                self.p.open_url(&url, None)?;
-                                Ok(format!("opened {url}"))
+                        None => {
+                            // An open browser tab by that name ("go to zoho mail") before launching anything.
+                            let tabs = self.browser_tabs(None)?;
+                            if let Some(t) = pick_tab(app, &tabs, 0.88) {
+                                return self.switch_tab(&tabs[t]);
                             }
-                            OpenRoute::Suggest(s) => bail!("no app or website called “{app}” (did you mean “{s}”?)"),
-                            _ => {
-                                self.p.launch(app)?;
-                                Ok(format!("{app} was not open; launched it"))
+                            match route_open(self.p, app) {
+                                OpenRoute::Url(url) => {
+                                    self.open_url_smart(&url, None, target.clone())?;
+                                    Ok(format!("opened {url}"))
+                                }
+                                OpenRoute::Suggest(s) => bail!("no app or website called “{app}” (did you mean “{s}”?)"),
+                                OpenRoute::App => {
+                                    self.p.launch(app)?;
+                                    Ok(format!("{app} was not open; launched it"))
+                                }
+                                OpenRoute::Unknown => bail!("{NEED_AI}no app, open tab or website called “{app}”"),
                             }
-                        },
+                        }
                     }
                 }
                 Reflex::OpenUrl { url, browser } => {
@@ -1318,6 +1402,69 @@ impl<'a> Executor<'a> {
                     self.p.inject_keys("ctrl+t")?;
                     Ok(format!("new tab in \"{}\"", w.title))
                 }
+                Reflex::Tab { what, browser } => {
+                    let tabs = self.browser_tabs(browser.as_deref())?;
+                    let mut top: Vec<(f32, String)> = tabs.iter().map(|t| (tab_score(what, &t.title), short(&t.title, 40))).collect();
+                    top.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    top.truncate(3);
+                    self.trace.ev("tabs", json!({ "n": tabs.len(), "top": top }));
+                    if let Some(t) = pick_tab(what, &tabs, 0.6) {
+                        first(self);
+                        return self.switch_tab(&tabs[t]);
+                    }
+                    if let Some(url) = reflex::site(what).map(String::from).or_else(|| {
+                        use bj_platform::names::{best, SURE};
+                        best(what, reflex::SITES.iter().map(|(k, _)| *k)).filter(|(_, sc)| *sc >= SURE).and_then(|(k, _)| reflex::site(k).map(String::from))
+                    }) {
+                        first(self);
+                        self.open_url_smart(&url, browser.as_deref(), target.clone())?;
+                        return Ok(format!("no “{what}” tab was open; opened {url}"));
+                    }
+                    // Unsure: name the likeliest tabs (speech-to-text often mangles brand names).
+                    let near: Vec<String> = top.iter().filter(|(sc, _)| *sc >= 0.55).map(|(_, t)| format!("“{t}”")).collect();
+                    if !near.is_empty() {
+                        bail!("{ASK}Which tab did you mean: {}?", near.join(", "));
+                    }
+                    bail!("{NEED_AI}no open tab called “{what}”")
+                }
+                Reflex::SearchHere(q) => {
+                    let w = match target.clone() {
+                        Some(w) => w,
+                        None => self.p.target_window()?,
+                    };
+                    if !is_browser(&w.process) {
+                        bail!("{NEED_AI}no web page is in front to search");
+                    }
+                    let page = page_title(&w.title);
+                    let site = ["youtube", "amazon", "flipkart", "wikipedia", "github"].into_iter()
+                        .find(|s| page.ends_with(s) || page.contains(&format!("- {s}")) || page == *s);
+                    let url = reflex::search_url_for(site.unwrap_or("google"), q).ok_or_else(|| anyhow!("no search for that site"))?;
+                    first(self);
+                    self.open_url_smart(&url, None, Some(w))?;
+                    Ok(format!("searched {} for “{q}”", site.unwrap_or("google")))
+                }
+                Reflex::Nav { key, times } => {
+                    let w = match target.clone() {
+                        Some(w) => w,
+                        None => self.p.target_window()?,
+                    };
+                    self.p.activate(&w)?;
+                    first(self);
+                    for k in 0..*times {
+                        if k > 0 {
+                            // Let the page start loading, or the browser merges the presses.
+                            std::thread::sleep(Duration::from_millis(350));
+                        }
+                        self.p.inject_keys(key)?;
+                    }
+                    let what = match *key {
+                        "alt+left" => "back",
+                        "alt+right" => "forward",
+                        "f5" => "reloaded",
+                        k => k,
+                    };
+                    Ok(format!("{what}{} in \"{}\"", if *times > 1 { format!(" ×{times}") } else { String::new() }, w.title))
+                }
                 Reflex::CloseTab => {
                     let w = match target.clone() {
                         Some(w) => w,
@@ -1385,7 +1532,13 @@ impl<'a> Executor<'a> {
                 Outcome::Done
             }
             Err(e) if format!("{e:#}").contains("KILLED") => Outcome::Killed,
-            Err(e) => Outcome::Failed(format!("{e:#}")),
+            Err(e) => {
+                let m = format!("{e:#}");
+                match m.find(ASK) {
+                    Some(i) => Outcome::Asked(m[i + ASK.len()..].to_string()),
+                    None => Outcome::Failed(m),
+                }
+            }
         };
         self.audit.write(json!({ "ev": "run_end", "outcome": format!("{out:?}") }));
         Ok(out)
@@ -1754,7 +1907,9 @@ impl<'a> Executor<'a> {
                     let kept: Vec<Value> = run_steps.iter().filter(|(c, _)| !failed_calls.contains(c)).map(|(_, v)| v.clone()).collect();
                     let done_port = self.portable(&final_raw);
                     let verified = done_port.as_ref().is_some_and(|d| d["done"].as_object().is_some_and(|o| !o.is_empty()));
-                    if verified && !self.confirmed_any && !kept.iter().any(|v| v.is_null()) {
+                    // A run that needed a second try is not a program: its later rounds fixed up a
+                    // state the first one left, and replaying all of them repeats steps.
+                    if verified && !self.confirmed_any && failed_calls.is_empty() && !kept.iter().any(|v| v.is_null()) {
                         self.memory.save_program(&app, intent, kept, done_port.unwrap());
                     }
                     return Ok(Outcome::Done);
@@ -1841,6 +1996,76 @@ pub fn url_related(url: &str, intent_lc: &str) -> bool {
 const BROWSER_EXES: &[&str] = &["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "comet.exe", "arc.exe",
     "google chrome", "microsoft edge", "firefox", "brave browser", "opera", "safari", "arc", "vivaldi"];
 
+/// A reflex error that means "the rules could not place this; let the planner try".
+pub const NEED_AI: &str = "needs the AI: ";
+/// A reflex error that is really a question for the user.
+const ASK: &str = "ask the user: ";
+
+pub fn needs_ai(o: &Outcome) -> bool {
+    matches!(o, Outcome::Failed(m) if m.contains(NEED_AI))
+}
+
+/// Without a planner, a NEED_AI failure is shown as a plain "couldn't".
+pub fn clean_need_ai(o: Outcome) -> Outcome {
+    match o {
+        Outcome::Failed(m) if m.contains(NEED_AI) => Outcome::Failed(format!("I couldn't find {}", m.replace(NEED_AI, "").trim_start_matches("no "))),
+        o => o,
+    }
+}
+
+/// One tab of an open browser window.
+#[derive(Debug, Clone)]
+pub struct TabInfo {
+    pub window: WindowInfo,
+    pub title: String,
+}
+
+/// How well a spoken name matches a tab title. Speech-to-text mangles brand names ("Zoho" heard as
+/// "joho"), so compare the name with every word and word pair of the title, not just the whole title.
+pub fn tab_score(what: &str, title: &str) -> f32 {
+    use bj_platform::names::{jaro_winkler, normalize};
+    let q = normalize(what);
+    let t = normalize(&page_title(title));
+    if q.is_empty() || t.is_empty() {
+        return 0.0;
+    }
+    let tw: Vec<&str> = t.split(' ').collect();
+    let qw: Vec<&str> = q.split(' ').collect();
+    if t.contains(&q) || qw.iter().all(|w| tw.contains(w)) {
+        return 1.0;
+    }
+    let qj = q.replace(' ', "");
+    let mut best = jaro_winkler(&qj, &t.replace(' ', ""));
+    for i in 0..tw.len() {
+        for n in 1..=qw.len().clamp(1, 3) {
+            if i + n <= tw.len() {
+                let piece: String = tw[i..i + n].concat();
+                best = best.max(jaro_winkler(&qj, &piece));
+            }
+        }
+    }
+    // Each query word found whole counts too ("zoho" in "zoho mail inbox").
+    let whole = qw.iter().filter(|w| w.len() > 2 && tw.contains(w)).count() as f32 / qw.len() as f32;
+    if whole > 0.0 {
+        best = best.max(0.6 + 0.35 * whole);
+    }
+    best
+}
+
+/// The tab to switch to: a clear match (score ≥ `sure`), or the best one when it beats every
+/// other tab by a wide margin (switching tabs is harmless and undone by one more command).
+pub fn pick_tab(what: &str, tabs: &[TabInfo], sure: f32) -> Option<usize> {
+    let mut sc: Vec<(usize, f32)> = tabs.iter().enumerate().map(|(i, t)| (i, tab_score(what, &t.title))).collect();
+    sc.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let (i, top) = *sc.first()?;
+    let second = sc.get(1).map_or(0.0, |x| x.1);
+    if top >= sure.max(0.88) || (top >= sure && top - second >= 0.12) {
+        Some(i)
+    } else {
+        None
+    }
+}
+
 pub fn is_browser(process: &str) -> bool {
     BROWSER_EXES.contains(&process.to_lowercase().as_str())
 }
@@ -1864,7 +2089,13 @@ fn page_title(title: &str) -> String {
             break;
         }
     }
-    // "Profile 1 - Microsoft Edge" style prefixes are rare; tab counts like "(63) YouTube" are not.
+    // Edge: "YouTube and 11 more pages - Personal - Microsoft Edge" (window title of a window with
+    // several tabs, plus the profile name).
+    static MORE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let more = MORE.get_or_init(|| Regex::new(r" and \d+ more pages?( - [^-]{1,40})?$").unwrap());
+    let t = more.replace(t, "");
+    let t = t.strip_suffix(" - personal").or_else(|| t.strip_suffix(" - work")).unwrap_or(&t);
+    // Tab counts like "(63) YouTube".
     t.trim_start_matches(|c: char| c == '(' || c.is_ascii_digit() || c == ')' || c == ' ').trim().to_string()
 }
 
@@ -2021,6 +2252,33 @@ fn norm_label(s: &str) -> String {
 #[cfg(test)]
 mod safety_tests {
     use super::*;
+
+    fn tabs(titles: &[&str]) -> Vec<TabInfo> {
+        let w = WindowInfo { handle: 1, pid: 1, title: "x - Google Chrome".into(), class: String::new(), process: "chrome.exe".into() };
+        titles.iter().map(|t| TabInfo { window: w.clone(), title: t.to_string() }).collect()
+    }
+
+    #[test]
+    fn edge_titles() {
+        assert_eq!(page_title("YouTube and 11 more pages - Personal - Microsoft\u{200b} Edge"), "youtube");
+        assert_eq!(page_title("(63) HTX Studio - YouTube - Google Chrome"), "htx studio - youtube");
+        assert!(on_site("YouTube and 2 more pages - Personal - Microsoft Edge", "https://www.youtube.com/results?search_query=x"));
+    }
+
+    #[test]
+    fn tab_picking() {
+        let t = tabs(&["Inbox (3) - Zoho Mail", "(63) HTX Studio - YouTube", "Gmail", "Penpot - Design Freedom for Teams"]);
+        let pick = |w: &str| pick_tab(w, &t, 0.6).map(|i| t[i].title.clone());
+        assert_eq!(pick("zoho mail").as_deref(), Some("Inbox (3) - Zoho Mail"));
+        assert_eq!(pick("zoho").as_deref(), Some("Inbox (3) - Zoho Mail"));
+        assert_eq!(pick("joho").as_deref(), Some("Inbox (3) - Zoho Mail"));
+        assert_eq!(pick("youtube").as_deref(), Some("(63) HTX Studio - YouTube"));
+        assert_eq!(pick("penpot").as_deref(), Some("Penpot - Design Freedom for Teams"));
+        assert_eq!(pick("spotify"), None);
+        // SwitchTo only takes a near-certain tab.
+        assert_eq!(pick_tab("zoho mail", &t, 0.88), Some(0));
+        assert_eq!(pick_tab("notepad", &t, 0.88), None);
+    }
 
     #[test]
     fn provenance() {

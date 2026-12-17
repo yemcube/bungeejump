@@ -388,3 +388,42 @@ pub fn names_match(want: &str, have: &str) -> bool {
     let (w, h) = (norm(want), norm(have));
     !w.is_empty() && w == h
 }
+
+/// Whether pasted `text` has landed in a field, from its value before and now. A field whose value
+/// changes for another reason first (a browser address bar shows the full URL once focused) must not
+/// count: restoring the old clipboard then makes the late paste insert the user's clipboard instead.
+/// So it has landed when the value shows the text's start; a value that changed but never shows it
+/// (a rich editor that reads back differently) counts after 700 ms.
+pub fn paste_landed(text: &str, before: &Option<String>, now: Option<String>, changed_at: &std::cell::Cell<Option<std::time::Instant>>) -> Option<bool> {
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let (Some(b), Some(now)) = (before, now) else { return None };
+    let want: String = squash(text).chars().take(24).collect();
+    if !want.is_empty() && squash(&now).contains(&want) && (squash(b) != squash(&now) || !squash(b).contains(&want)) {
+        return Some(true);
+    }
+    if now != *b {
+        let t = changed_at.get().unwrap_or_else(|| {
+            let t = std::time::Instant::now();
+            changed_at.set(Some(t));
+            t
+        });
+        return Some(t.elapsed() >= std::time::Duration::from_millis(700));
+    }
+    Some(false)
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::paste_landed;
+    use std::cell::Cell;
+
+    #[test]
+    fn address_bar_change_is_not_the_paste() {
+        let c = Cell::new(None);
+        let before = Some("example.com".to_string());
+        // Focusing the address bar shows the full URL: not our paste yet.
+        assert_eq!(paste_landed("https://example.com/a", &before, Some("https://example.com/".into()), &c), Some(false));
+        assert_eq!(paste_landed("https://example.com/a", &before, Some("https://example.com/a".into()), &c), Some(true));
+        assert_eq!(paste_landed("hello there", &None, Some("x".into()), &c), None);
+    }
+}

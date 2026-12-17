@@ -132,8 +132,12 @@ fn call_tool(p: &mut dyn Platform, planner: &mut Option<Arc<dyn Planner>>, name:
             let opts = Options { yes: false, verbose: false, ..Default::default() };
             let t0 = std::time::Instant::now();
             let mut ex = Executor::new(p, opts, confirm_dialog());
-            let out = if let Some(rf) = bj_exec::reflex::parse(&intent) {
-                ex.run_reflex(&rf, &intent, start, t0)?
+            let reflexed = match bj_exec::reflex::parse(&intent) {
+                Some(rf) => Some(ex.run_reflex(&rf, &intent, start.clone(), t0)?),
+                None => None,
+            };
+            let out = if let Some(o) = reflexed.filter(|o| !bj_exec::needs_ai(o)) {
+                o
             } else {
                 if planner.is_none() {
                     *planner = Some(bj_brain::planner_from_env()?);

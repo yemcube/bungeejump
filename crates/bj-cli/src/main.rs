@@ -261,20 +261,26 @@ fn real_main() -> Result<()> {
                         None => None,
                     };
                     let t_submit = *T_SUBMIT.get().unwrap();
-                    let mut ex = Executor::new(p.as_mut(), opts, confirm_on_console());
+                    let mut ex = Executor::new(p.as_mut(), opts.clone(), confirm_on_console());
                     let out = ex.run_reflex(&r, &intent, start, t_submit)?;
                     let ms = t_submit.elapsed().as_secs_f64() * 1e3;
-                    if let Some(path) = &ex.trace.path {
-                        eprintln!("[trace {}]", path.display());
-                    }
-                    return match out {
-                        Outcome::Done => {
-                            eprintln!("DONE in {ms:.0} ms (reflex, no model call)");
-                            Ok(())
+                    let has_key = std::env::var("ANTHROPIC_API_KEY").is_ok_and(|k| !k.is_empty());
+                    if bj_exec::needs_ai(&out) && has_key {
+                        eprintln!("[reflex could not place it; asking the planner]");
+                    } else {
+                        let out = bj_exec::clean_need_ai(out);
+                        if let Some(path) = &ex.trace.path {
+                            eprintln!("[trace {}]", path.display());
                         }
-                        Outcome::Killed => bail!("KILLED by user"),
-                        Outcome::Failed(r) | Outcome::Asked(r) => bail!("FAILED after {ms:.0} ms: {r}"),
-                    };
+                        return match out {
+                            Outcome::Done => {
+                                eprintln!("DONE in {ms:.0} ms (reflex, no model call)");
+                                Ok(())
+                            }
+                            Outcome::Killed => bail!("KILLED by user"),
+                            Outcome::Failed(r) | Outcome::Asked(r) => bail!("FAILED after {ms:.0} ms: {r}"),
+                        };
+                    }
                 }
             }
             let planner = bj_brain::planner_from_env()?;

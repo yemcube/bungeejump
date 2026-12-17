@@ -27,6 +27,14 @@ pub enum Reflex {
     CloseTab,
     /// A new tab in the front browser window (or the first browser window): ctrl+t.
     NewTab,
+    /// Switch to an open browser tab by its title ("go to the Zoho tab", "go to Zoho Mail in Chrome").
+    /// No match: the site in that browser, else the planner.
+    Tab { what: String, browser: Option<String> },
+    /// A key chord in the front window, `times` times: back, forward, reload, scroll, zoom, tab N,
+    /// copy/paste ("go back twice", "refresh", "scroll down", "zoom in", "go to the second tab").
+    Nav { key: &'static str, times: u32 },
+    /// "search for X" with no site named: the search of the site the front tab is on, else Google.
+    SearchHere(String),
     /// Move the front window (or the app's) to a part of the screen (see `Platform::place_window`).
     Place { app: Option<String>, place: &'static str },
     /// Keep a fact about the user ("remember my brand is Acme").
@@ -93,7 +101,7 @@ fn windows_and_memory(s: &str) -> Option<Reflex> {
     let [close_this, close_tab, new_tab, close_app, place_to, place_bare, make_size, remember, forget, recall] = W.get_or_init(|| {
         [
             re(r"^(?:close|shut)(?:\s+(?:it|this|that|this window|that window|the window|the current window|current window|window))?$"),
-            re(r"^close\s+(?:this|the|that|current|the current)\s+tab$"),
+            re(r"^close\s+(?:(?:this|the|that|current|the current)\s+)?tab$"),
             // "open your tab" is how Whisper often hears "open new tab".
             re(r"^(?:open\s+|start\s+)?(?:a\s+|another\s+|one\s+)?(?:new|your|a new)\s+tab(?:\s+(?:in|on)\s+(?:the\s+)?(?:browser|chrome|edge|firefox|brave))?$"),
             re(r"^(close|shut|quit|exit)\s+(?:the\s+|all\s+(?:the\s+)?)?([a-z0-9][a-z0-9 .+&'-]{0,30}?)(?:\s+(windows?|app|application|completely))?$"),
@@ -229,7 +237,7 @@ fn web(s: &str) -> Option<Reflex> {
         [
             re(&format!(r"^(?:open|go to|launch|take me to|visit|browse to|navigate to|load)\s+(?:the\s+)?(.+?)\s+(?:in|on|using|with)\s+(?:the\s+)?({b})(?:\s+browser)?$")),
             re(&format!(r"^(?:open|launch|start)\s+(?:the\s+)?({b})(?:\s+browser)?\s*(?:,|and|then)\s*(?:then\s+)?(?:open|go to|visit|load|navigate to)\s+(?:the\s+)?(.+)$")),
-            re(r"^(?:search|look up|find)\s+(?:for\s+)?(.+?)\s+(?:on|in|using)\s+(youtube|google maps|google|the web|amazon|flipkart|wikipedia|github|maps|swiggy)$"),
+            re(r"^(?:search|look up|find|play)\s+(?:for\s+)?(.+?)\s+(?:on|in|using)\s+(youtube|google maps|google|the web|amazon|flipkart|wikipedia|github|maps|swiggy)$"),
             re(r"^(?:google|search google for|search the web for|search the internet for|google search)\s+(.+)$"),
             // "open gmail and chrome", "open chrome and gmail"
             re(r"^(?:open|launch|start)\s+(?:the\s+)?(.+?)\s+(?:and|with|,)\s+(?:the\s+)?(.+)$"),
@@ -281,6 +289,15 @@ fn web(s: &str) -> Option<Reflex> {
     if let Some(c) = search_on.captures(s) {
         let base = SEARCH.iter().find(|(k, _)| *k == &c[2])?.1;
         return Some(Reflex::OpenUrl { url: format!("{base}{}", encode(&c[1])), browser: None });
+    }
+    // "search youtube for arijit singh", "youtube search arijit singh"
+    static SF: OnceLock<Regex> = OnceLock::new();
+    let sf = SF.get_or_init(|| re(r"^(?:search\s+(?:on\s+|in\s+)?(youtube|google|amazon|flipkart|wikipedia|github)\s+(?:for\s+)?|(youtube|google|amazon|flipkart|wikipedia|github)\s+search\s+(?:for\s+)?)(.+)$"));
+    if let Some(c) = sf.captures(s) {
+        let site = c.get(1).or(c.get(2))?.as_str();
+        if let Some(url) = search_url_for(site, c[3].trim()) {
+            return Some(Reflex::OpenUrl { url, browser: None });
+        }
     }
     if let Some(c) = google.captures(s) {
         return Some(Reflex::OpenUrl { url: format!("https://www.google.com/search?q={}", encode(&c[1])), browser: None });
@@ -352,6 +369,158 @@ const SETTINGS: &[(&str, &str)] = &[
     ("microphone", "ms-settings:privacy-microphone"),
 ];
 
+const BROWSERS_RE: &str = r"(chrome|google chrome|edge|microsoft edge|firefox|brave|opera|vivaldi|the browser|browser)";
+
+/// "go to the tab of Zoho", "go to the tab which says Zoho", "tab in Chrome which is Zoho",
+/// "switch to the Gmail tab", "go to Zoho Mail in Chrome", "next tab".
+fn tab(s: &str) -> Option<Reflex> {
+    static T: OnceLock<[Regex; 5]> = OnceLock::new();
+    let [of, named, in_browser, go_in, step] = T.get_or_init(|| {
+        let b = BROWSERS_RE;
+        let rel = r"(?:of|for|with|which|that|where|called|named|titled|showing|saying|having)(?:\s+(?:says|is|shows|has|reads|it says|is called|is named|has the))?";
+        [
+            re(&format!(r"^(?:(?:go|switch|move|jump|take me|bring me|change)\s+(?:back\s+)?to\s+)?(?:the\s+)?(?:tab|tap)\s*,?\s+{rel}\s+(.+?)(?:\s+(?:in|on)\s+(?:the\s+)?{b})?$")),
+            re(&format!(r"^(?:(?:go|switch|move|jump|change)\s+(?:back\s+)?to|open|show me|show|bring up|find)\s+(?:the\s+|my\s+)?(.+?)\s+(?:tab|tap)(?:\s+(?:in|on)\s+(?:the\s+)?{b})?$")),
+            re(&format!(r"^(?:(?:go|switch|move|jump)\s+(?:back\s+)?to\s+)?(?:the\s+|a\s+)?(?:tab|tap)\s+(?:in|on)\s+(?:the\s+)?{b}\s*,?\s+{rel}\s+(.+)$")),
+            re(&format!(r"^(?:go|switch|jump|take me|change)\s+(?:back\s+)?to\s+(?:the\s+|my\s+)?(.+?)\s+(?:in|on)\s+(?:the\s+)?{b}$")),
+            re(r"^(?:go\s+to\s+|switch\s+to\s+|open\s+)?(?:the\s+)?(next|previous|last|prior)\s+tab$"),
+        ]
+    });
+    let clean = |w: &str| w.trim().trim_matches(|c: char| c == ',' || c == '"').trim_start_matches("the ").trim().to_string();
+    let browser = |m: Option<regex::Match>| m.map(|m| m.as_str().replace("google ", "").replace("microsoft ", "").replace("the ", "")).filter(|b| b != "browser");
+    if let Some(c) = step.captures(s) {
+        let key = if &c[1] == "next" { "ctrl+tab" } else { "ctrl+shift+tab" };
+        return Some(Reflex::Nav { key, times: 1 });
+    }
+    let (what, b) = if let Some(c) = of.captures(s) {
+        (clean(&c[1]), browser(c.get(2)))
+    } else if let Some(c) = in_browser.captures(s) {
+        (clean(&c[2]), browser(c.get(1)))
+    } else if let Some(c) = named.captures(s) {
+        (clean(&c[1]), browser(c.get(2)))
+    } else if let Some(c) = go_in.captures(s) {
+        (clean(&c[1]), browser(c.get(2)))
+    } else {
+        return None;
+    };
+    if what.is_empty() || what.split_whitespace().count() > 6 || domain(&what).is_some()
+        || matches!(what.as_str(), "new" | "a new" | "another" | "this" | "that" | "it" | "other" | "top" | "bottom" | "your" | "a" | "one" | "my" | "your new" | "a blank" | "blank" | "empty")
+        || what.split_whitespace().any(|w| matches!(w, "first" | "second" | "third" | "fourth" | "fifth" | "last" | "next" | "previous")) {
+        return None;
+    }
+    Some(Reflex::Tab { what, browser: b })
+}
+
+fn count_word(w: &str) -> Option<u32> {
+    Some(match w {
+        "a" | "an" | "one" | "once" | "1" => 1,
+        "two" | "twice" | "2" | "to" | "too" => 2,
+        "three" | "thrice" | "3" => 3,
+        "four" | "4" => 4,
+        "five" | "5" => 5,
+        w => w.parse().ok().filter(|n| (1..=10).contains(n))?,
+    })
+}
+
+/// "go back", "back", "go back twice", "go back 2 pages", "previous page", "go forward", "refresh".
+/// One press each: never the site's home page, never the planner (which may press Back again to
+/// "check").
+fn nav(s: &str) -> Option<Reflex> {
+    static N: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [back, fwd, reload] = N.get_or_init(|| {
+        [
+            // "go bank" is how Whisper often hears a short "go back".
+            re(r"^(?:(?:go|navigate|take me|move|step|jump)\s+)?(?:back|bank)(?:wards?)?(?:\s+(?:in|on)\s+(?:the\s+)?(?:browser|chrome|edge|firefox|brave|tab|page))?(?:\s+(once|twice|thrice|a|an|one|two|to|too|three|four|five|\d+)(?:\s+(?:more\s+)?(?:page|pages|time|times|step|steps))?)?$|^(?:go\s+(?:back\s+)?to\s+(?:the\s+)?|open\s+(?:the\s+)?)?(?:previous|last|prior)\s+page$"),
+            re(r"^(?:(?:go|navigate|move|step)\s+)?forwards?(?:\s+(?:in|on)\s+(?:the\s+)?(?:browser|chrome|edge|firefox|brave|tab|page))?(?:\s+(once|twice|thrice|a|an|one|two|to|too|three|four|five|\d+)(?:\s+(?:more\s+)?(?:page|pages|time|times|step|steps))?)?$"),
+            re(r"^(?:refresh|reload)(?:\s+(?:it|this|that|the|this page|the page|that page|page|the tab|this tab|tab|the site|the website))?$"),
+        ]
+    });
+    if s == "bank" || s == "back off" {
+        return None;
+    }
+    if let Some(c) = back.captures(s) {
+        let times = c.get(1).map_or(Some(1), |m| count_word(m.as_str()))?;
+        return Some(Reflex::Nav { key: "alt+left", times });
+    }
+    if let Some(c) = fwd.captures(s) {
+        let times = c.get(1).map_or(Some(1), |m| count_word(m.as_str()))?;
+        return Some(Reflex::Nav { key: "alt+right", times });
+    }
+    if reload.is_match(s) {
+        return Some(Reflex::Nav { key: "f5", times: 1 });
+    }
+    keys(s)
+}
+
+/// Plain keyboard commands for the front window.
+fn keys(s: &str) -> Option<Reflex> {
+    static K: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let table = K.get_or_init(|| {
+        [
+            (r"^(?:scroll|page|go)\s+down(?:\s+(?:a\s+)?(?:bit|little|page|more))?$", "pagedown"),
+            (r"^(?:scroll|page|go)\s+up(?:\s+(?:a\s+)?(?:bit|little|page|more))?$", "pageup"),
+            (r"^(?:scroll|go|jump|take me)\s+(?:back\s+)?(?:up\s+)?to\s+(?:the\s+)?(?:very\s+)?top(?:\s+of\s+(?:the|this)\s+page)?$|^(?:scroll\s+to\s+)?top of (?:the|this) page$", "ctrl+home"),
+            (r"^(?:scroll|go|jump|take me)\s+(?:down\s+)?to\s+(?:the\s+)?(?:very\s+)?(?:bottom|end)(?:\s+of\s+(?:the|this)\s+page)?$|^(?:scroll\s+to\s+)?(?:bottom|end) of (?:the|this) page$", "ctrl+end"),
+            (r"^zoom\s+in(?:\s+(?:a\s+)?(?:bit|little|more))?$|^make (?:it|this|the text|text) bigger$", "ctrl+plus"),
+            (r"^zoom\s+out(?:\s+(?:a\s+)?(?:bit|little|more))?$|^make (?:it|this|the text|text) smaller$", "ctrl+minus"),
+            (r"^(?:reset\s+(?:the\s+)?zoom|actual size|zoom\s+(?:to\s+)?100(?:\s*%|\s+percent)?)$", "ctrl+0"),
+            (r"^(?:re-?open|restore|bring back)\s+(?:the\s+)?(?:last\s+|closed\s+|last closed\s+)?tab(?:\s+(?:i|that i)\s+closed)?$|^undo close tab$", "ctrl+shift+t"),
+            (r"^(?:open\s+)?(?:a\s+)?new\s+(?:browser\s+)?window$", "ctrl+n"),
+            (r"^(?:open\s+)?(?:an?\s+)?(?:new\s+)?(?:incognito|private|inprivate)(?:\s+(?:window|tab|mode))?$", "ctrl+shift+n"),
+            (r"^(?:switch|change)\s+(?:the\s+)?tabs?$", "ctrl+tab"),
+            (r"^(?:copy|copy (?:it|this|that|the selection|selection))$", "ctrl+c"),
+            (r"^(?:paste|paste (?:it|this|that|here))$", "ctrl+v"),
+            (r"^(?:cut|cut (?:it|this|that))$", "ctrl+x"),
+            (r"^undo(?:\s+(?:it|this|that))?$", "ctrl+z"),
+            (r"^redo(?:\s+(?:it|this|that))?$", "ctrl+y"),
+            (r"^select\s+(?:all|everything)$", "ctrl+a"),
+            (r"^(?:take|grab|capture)\s+(?:a\s+)?(?:screenshot|screen shot|snip|screen grab)$|^screenshot$", "win+shift+s"),
+            (r"^(?:save|save (?:it|this|the file|this file))$", "ctrl+s"),
+        ]
+        .into_iter()
+        .map(|(p, k)| (re(p), k))
+        .collect()
+    });
+    if let Some((_, k)) = table.iter().find(|(r, _)| r.is_match(s)) {
+        return Some(Reflex::Nav { key: k, times: 1 });
+    }
+    // "go to tab 2", "second tab", "switch to the third tab", "last tab"
+    static N: OnceLock<Regex> = OnceLock::new();
+    let n = N.get_or_init(|| re(r"^(?:(?:go|switch|jump|move)\s+to\s+|open\s+)?(?:the\s+)?(?:tab\s+(?:number\s+)?(\d|one|two|three|four|five|six|seven|eight)|(first|second|third|fourth|fifth|sixth|seventh|eighth|last)\s+tab)$"));
+    if let Some(c) = n.captures(s) {
+        let w = c.get(1).or(c.get(2))?.as_str();
+        let k = match w {
+            "1" | "one" | "first" => "ctrl+1",
+            "2" | "two" | "second" => "ctrl+2",
+            "3" | "three" | "third" => "ctrl+3",
+            "4" | "four" | "fourth" => "ctrl+4",
+            "5" | "five" | "fifth" => "ctrl+5",
+            "6" | "six" | "sixth" => "ctrl+6",
+            "7" | "seven" | "seventh" => "ctrl+7",
+            "8" | "eight" | "eighth" => "ctrl+8",
+            "last" => "ctrl+9",
+            _ => return None,
+        };
+        return Some(Reflex::Nav { key: k, times: 1 });
+    }
+    // "search for arijit singh songs", "search arijit singh": the current site's search.
+    static S: OnceLock<Regex> = OnceLock::new();
+    let srch = S.get_or_init(|| re(r"^(?:search|look up|search up)\s+(?:for\s+)?(.+?)(?:\s+(?:here|on this site|on this page|in this tab))?$"));
+    if let Some(c) = srch.captures(s) {
+        let q = c[1].trim();
+        // "search youtube for x" / "search for x on youtube" are handled by `web`.
+        if !q.is_empty() && q.split_whitespace().count() <= 12 && !q.contains(" on ") && !q.contains(" in ") && !q.starts_with("youtube ") && !q.starts_with("google ") {
+            return Some(Reflex::SearchHere(q.to_string()));
+        }
+    }
+    None
+}
+
+/// The site search URL for a page title's site ("(63) HTX Studio - YouTube" -> YouTube's).
+pub fn search_url_for(site_name: &str, q: &str) -> Option<String> {
+    SEARCH.iter().find(|(k, _)| *k == site_name).map(|(_, b)| format!("{b}{}", encode(q)))
+}
+
 fn re(p: &str) -> Regex {
     Regex::new(p).unwrap()
 }
@@ -409,6 +578,12 @@ fn parse_lower(intent: &str) -> Option<Reflex> {
     let s = s.trim_start_matches("please ").trim_end_matches(" please").trim().to_string();
     if s.is_empty() {
         return None;
+    }
+    if let Some(n) = nav(&s) {
+        return Some(n);
+    }
+    if let Some(t) = tab(&s) {
+        return Some(t);
     }
     if let Some(w) = web(&s) {
         return Some(w);
@@ -531,6 +706,49 @@ mod tests {
         assert_eq!(parse("quit spotify"), close(Some("spotify"), true));
         assert_eq!(parse("close this tab"), Some(Reflex::CloseTab));
         assert_eq!(parse("open new tab"), Some(Reflex::NewTab));
+        let back = |n| Some(Reflex::Nav { key: "alt+left", times: n });
+        assert_eq!(parse("Go back."), back(1));
+        assert_eq!(parse("go bank"), back(1));
+        assert_eq!(parse("back"), back(1));
+        assert_eq!(parse("go back once"), back(1));
+        assert_eq!(parse("go back a page"), back(1));
+        assert_eq!(parse("go back twice"), back(2));
+        assert_eq!(parse("go back 3 pages"), back(3));
+        assert_eq!(parse("go back two times"), back(2));
+        assert_eq!(parse("previous page"), back(1));
+        assert_eq!(parse("go to the previous page"), back(1));
+        assert_eq!(parse("go back in chrome"), back(1));
+        assert_eq!(parse("go forward"), Some(Reflex::Nav { key: "alt+right", times: 1 }));
+        assert_eq!(parse("Refresh the page."), Some(Reflex::Nav { key: "f5", times: 1 }));
+        assert_eq!(parse("reload"), Some(Reflex::Nav { key: "f5", times: 1 }));
+        assert_eq!(parse("go back to the search results"), None);
+        let tab = |w: &str, b: Option<&str>| Some(Reflex::Tab { what: w.into(), browser: b.map(String::from) });
+        assert_eq!(parse("Go to Zoho Mail in Chrome."), tab("zoho mail", Some("chrome")));
+        assert_eq!(parse("Go to the tab of Jokunho."), tab("jokunho", None));
+        assert_eq!(parse("go to the tab which says joho"), tab("joho", None));
+        assert_eq!(parse("Tab in Chrome, which is Jovo."), tab("jovo", Some("chrome")));
+        assert_eq!(parse("switch to the gmail tab"), tab("gmail", None));
+        assert_eq!(parse("go to the youtube tab in edge"), tab("youtube", Some("edge")));
+        assert_eq!(parse("next tab"), Some(Reflex::Nav { key: "ctrl+tab", times: 1 }));
+        assert_eq!(parse("go to the previous tab"), Some(Reflex::Nav { key: "ctrl+shift+tab", times: 1 }));
+        assert!(!matches!(parse("go to new tab"), Some(Reflex::Tab { .. })));
+        assert_eq!(parse("open new tab"), Some(Reflex::NewTab));
+        assert_eq!(parse("open the zoho tab"), tab("zoho", None));
+        assert_eq!(parse("show me the gmail tab"), tab("gmail", None));
+        let key = |k| Some(Reflex::Nav { key: k, times: 1 });
+        assert_eq!(parse("scroll down"), key("pagedown"));
+        assert_eq!(parse("go to the top"), key("ctrl+home"));
+        assert_eq!(parse("zoom in"), key("ctrl+plus"));
+        assert_eq!(parse("go to the second tab"), key("ctrl+2"));
+        assert_eq!(parse("go to tab 3"), key("ctrl+3"));
+        assert_eq!(parse("reopen closed tab"), key("ctrl+shift+t"));
+        assert_eq!(parse("close tab"), Some(Reflex::CloseTab));
+        assert_eq!(parse("Search for Arjit Singh songs."), Some(Reflex::SearchHere("arjit singh songs".into())));
+        assert_eq!(parse("search youtube for arijit singh"), Some(Reflex::OpenUrl { url: "https://www.youtube.com/results?search_query=arijit+singh".into(), browser: None }));
+        assert_eq!(parse("play arijit singh songs on youtube"), Some(Reflex::OpenUrl { url: "https://www.youtube.com/results?search_query=arijit+singh+songs".into(), browser: None }));
+        assert_eq!(parse("search for the report in downloads"), None);
+        assert_eq!(parse("go back 50 pages"), None);
+        assert_ne!(parse("go to bank of america"), back(1));
         assert_eq!(parse("Open your tab."), Some(Reflex::NewTab));
         assert_eq!(parse("new tab in chrome"), Some(Reflex::NewTab));
         assert_eq!(parse("open a new tab and search cats"), None);

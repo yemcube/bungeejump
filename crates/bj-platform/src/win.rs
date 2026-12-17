@@ -806,10 +806,9 @@ impl Platform for WinPlatform {
                 field.as_ref()?.get_pattern::<UIValuePattern>().ok()?.get_value().ok()
             };
             let before = read();
-            let landed = || match (&before, read()) {
-                (Some(b), Some(now)) => Some(now != *b),
-                _ => None, // field has no readable value: fall back to a fixed delay
-            };
+            let changed_at = std::cell::Cell::new(None);
+            // None: the field has no readable value, so paste_text falls back to a fixed delay.
+            let landed = || crate::paste_landed(text, &before, read(), &changed_at);
             match clipboard::paste_text(text, |chord| self.inject_keys(chord), landed) {
                 Ok(()) => return Ok(()),
                 // After ctrl+v was sent, typing as well could insert the text twice: fail the step.
