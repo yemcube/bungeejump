@@ -74,6 +74,11 @@ Step verbs (the "do" field):
                                                            brave; default browser if omitted). Use it for any website
                                                            instead of typing into an address bar.
 - {"do":"look"}                                           attach a screenshot to the next SCREEN (then end with replan)
+- {"do":"camera"}                                         take a photo with the user's webcam and attach it to the next SCREEN
+                                                           (then end with replan): for anything about the user or what they
+                                                           show ("how many fingers?", "what am I holding?", "how do I look?")
+- {"do":"paste_svg","svg":"<svg ...>...</svg>"}            paste a complete SVG into a design app (Figma, Penpot, Illustrator,
+                                                           Inkscape), which turns it into editable layers; see rule 22
 - {"do":"close_window"}                                   close the SCREEN's window (the window shown, not others of the app)
 - {"do":"place","where":"left"}                           move/size the SCREEN's window: left, right, top, bottom (halves),
                                                            top-left, top-right, bottom-left, bottom-right, quarter, left-third,
@@ -104,12 +109,14 @@ Final line, exactly one of:
                                                            {"done":{"appears":{"name_re":"Display is 125"}}}. Add one
                                                            whenever the result is visible.
 - {"replan":"what you expect to see next"}                you need a fresh SCREEN after these steps
-- {"ask":"question for the user"}                         the intent is ambiguous
+- {"ask":"question for the user"}                         the intent is ambiguous and no sensible default exists (rare: when
+                                                           a reasonable guess is possible, act on it instead of asking)
 - {"answer":"1.5 million views"}                          the INTENT is a question ("how many views?", "what's the weather?",
-                                                           "which train is fastest?"): one or two short spoken sentences,
-                                                           read from the SCREEN. If the answer is not on the SCREEN yet, act
-                                                           first (open, search, scroll) and replan; answer only from what you
-                                                           can see, never from memory.
+                                                           "which train is fastest?", "how many fingers can you see?"): short
+                                                           plain text drawn on the user's screen (one to three sentences), read
+                                                           from the SCREEN or the CAMERA photo. If the answer is not there yet,
+                                                           act first (open, search, scroll, camera) and replan; answer only from
+                                                           what you can see, never from memory.
 - {"fail":"reason"}                                       the intent is impossible on this screen
 
 Rules:
@@ -170,6 +177,20 @@ Rules:
     A circle or square needs a square drag box: x2-x1 must equal y2-y1. A shape that is still
     selected (dashed box with handles) is drawn: do not draw it again. Never resize, save or close a document to make
     room; if the drawing area is too small, zoom (ctrl+plus) or say so. When the result is visible, done.
+22. Designing in Figma, Penpot, Illustrator or Inkscape (a status bar, button, card, icon, navbar, screen, logo):
+    never build it from pointer drags. Write the whole thing as ONE complete SVG and paste it with paste_svg:
+    real sizes in px, a width/height and viewBox on <svg>, every part drawn (text as <text> with font-family
+    "Inter, SF Pro Text, Arial" and font-weight, icons as <path>/<rect>/<circle>), grouped with <g id="...">
+    names. Match the real thing closely: an iPhone status bar is 393x54: "9:41" (17px, weight 600) on the left,
+    and on the right cellular bars, a wifi fan and a battery (outlined body with a fill and a cap). First put
+    keyboard focus in the canvas: if a frame should hold it, select that frame (press its name in the layers
+    list, or click_at it); otherwise click_at an empty spot of the canvas. Then paste_svg, then {"replan":...}
+    and look at the screenshot: if it is not where it belongs, move it with the X/Y fields of the design panel
+    (set_value), or press shift+2 to see it. When asked to improve or redo a design, paste a better complete
+    SVG and delete the old layers (select them, delete key) rather than editing shapes one by one.
+23. CAMERA: when a CAMERA photo is attached, "you see" means the photo and "I"/"me" is the person in it.
+    Count and describe carefully (fingers held up, objects, gestures) and answer with {"answer":...}.
+    Never claim to see something that is not in it; if the photo is dark or blurred, say so.
 "#;
 
 #[derive(Debug, Clone, Default)]
@@ -183,6 +204,8 @@ pub struct PlanRequest {
     pub think: bool,
     /// Screenshot of the target window (PNG, base64) when its accessibility tree is too thin to act on.
     pub image: Option<String>,
+    /// A photo just taken with the user's webcam (PNG, base64), for questions about the user.
+    pub camera: Option<String>,
     /// What the user told bungeejump about themselves (local knowledge), relevant ones first.
     pub facts: Vec<String>,
     /// The user's corrections of earlier attempts at similar requests.
@@ -232,6 +255,9 @@ impl PlanRequest {
                 s.push_str(m);
                 s.push('\n');
             }
+        }
+        if self.camera.is_some() {
+            s.push_str("CAMERA: the photo labelled CAMERA was just taken with the user's webcam; it shows the user, not the screen.\n");
         }
         s.push_str("SCREEN:\n");
         s.push_str(&self.screen);
@@ -355,21 +381,31 @@ impl OpenAiPlanner {
 
     fn body(&self, req: &PlanRequest) -> Value {
         let mut system = system_prompt().to_string();
-        let user: Value = match &req.image {
-            Some(png) => {
-                system.push_str(VISION_NOTE);
-                json!([
-                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}},
-                    {"type": "text", "text": req.user_text()},
-                ])
+        if req.image.is_some() {
+            system.push_str(VISION_NOTE);
+        }
+        let user: Value = if req.image.is_none() && req.camera.is_none() {
+            json!(req.user_text())
+        } else {
+            let mut parts = vec![];
+            if let Some(jpg) = &req.camera {
+                parts.push(json!({"type": "text", "text": "CAMERA:"}));
+                parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{jpg}")}}));
             }
-            None => json!(req.user_text()),
+            if let Some(png) = &req.image {
+                if req.camera.is_some() {
+                    parts.push(json!({"type": "text", "text": "SCREENSHOT:"}));
+                }
+                parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}));
+            }
+            parts.push(json!({"type": "text", "text": req.user_text()}));
+            Value::Array(parts)
         };
         let mut b = json!({
             "model": self.model,
             "stream": true,
             "stream_options": {"include_usage": true},
-            "max_tokens": if req.think { 4096 } else { 1024 },
+            "max_tokens": 4096,
             "temperature": 0,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         });
@@ -533,19 +569,30 @@ impl AnthropicPlanner {
 
     fn body(&self, req: &PlanRequest) -> Value {
         let mut system = vec![json!({"type": "text", "text": system_prompt(), "cache_control": {"type": "ephemeral"}})];
-        let content = match &req.image {
-            Some(png) => {
-                system.push(json!({"type": "text", "text": VISION_NOTE.trim_start()}));
-                json!([
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}},
-                    {"type": "text", "text": req.user_text()},
-                ])
+        if req.image.is_some() {
+            system.push(json!({"type": "text", "text": VISION_NOTE.trim_start()}));
+        }
+        let content = if req.image.is_none() && req.camera.is_none() {
+            json!(req.user_text())
+        } else {
+            let mut parts = vec![];
+            if let Some(png) = &req.camera {
+                parts.push(json!({"type": "text", "text": "CAMERA:"}));
+                parts.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}));
             }
-            None => json!(req.user_text()),
+            if let Some(png) = &req.image {
+                if req.camera.is_some() {
+                    parts.push(json!({"type": "text", "text": "SCREENSHOT:"}));
+                }
+                parts.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}));
+            }
+            parts.push(json!({"type": "text", "text": req.user_text()}));
+            Value::Array(parts)
         };
         let mut b = json!({
             "model": self.model,
-            "max_tokens": 1024,
+            // Room for a whole SVG design in one paste_svg step.
+            "max_tokens": 4096,
             "stream": true,
             "system": system,
             "messages": [{"role": "user", "content": content}],

@@ -648,7 +648,11 @@ fn parse_lower(intent: &str) -> Option<Reflex> {
     }
     if let Some(c) = p.switch.captures(&s) {
         let app = c[1].trim().to_string();
-        if app.split_whitespace().count() <= 4 && !app.contains("settings") {
+        // "bring in a status bar", "bring the logo here": making something, not a window to show.
+        let bring_thing = s.starts_with("bring ") && !s.ends_with("to the front");
+        let filler = ["in", "on", "a", "an", "some", "me", "it", "this", "that", "here", "back"];
+        let first = app.split_whitespace().next().unwrap_or("");
+        if app.split_whitespace().count() <= 4 && !app.contains("settings") && !bring_thing && !filler.contains(&first) {
             return Some(Reflex::SwitchTo(app));
         }
     }
@@ -670,6 +674,10 @@ mod tests {
     #[test]
     fn parses() {
         assert_eq!(parse("Open Notepad"), Some(Reflex::Open("notepad".into())));
+        assert_eq!(parse("bring in status bar"), None);
+        assert_eq!(parse("bring the logo here"), None);
+        assert_eq!(parse("bring chrome to the front"), Some(Reflex::SwitchTo("chrome".into())));
+        assert_eq!(parse("let's play rock paper scissors"), None);
         let url = |u: &str, b: Option<&str>| Some(Reflex::OpenUrl { url: u.into(), browser: b.map(String::from) });
         assert_eq!(parse("open gmail in chrome"), url("https://mail.google.com", Some("chrome")));
         assert_eq!(parse("open gmail and chrome"), url("https://mail.google.com", Some("chrome")));

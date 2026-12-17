@@ -150,7 +150,6 @@ pub struct Shared {
     pub next_id: AtomicU64,
     pub ctx: egui::Context,
     pub events: Sender<Event>,
-    pub speaker: bj_voice::tts::Speaker,
     pub run: Mutex<RunCfg>,
     /// Set by the hotkey: treat the next sentence as a command (like saying the wake word).
     pub wake_now: AtomicBool,
@@ -181,9 +180,11 @@ impl Shared {
         let _ = self.events.send(e);
         self.ctx.request_repaint();
     }
+    /// Talk back to the user: the text is drawn on the screen (never spoken), long enough to read.
     pub fn say(&self, text: &str) {
-        if self.speak.load(Ordering::Relaxed) {
-            self.speaker.say(text);
+        let t = text.trim();
+        if !t.is_empty() {
+            bj_platform::overlay::note(t, bj_platform::overlay::read_ms(t));
         }
     }
     pub fn id(&self) -> u64 {
@@ -293,18 +294,20 @@ impl Shared {
         keyed(self.talk.load(Ordering::SeqCst), *self.talk_span.lock().unwrap(), start, end)
     }
 
-    /// Put a yes/no question to the user (window buttons or voice) and wait for the answer.
-    fn ask(&self, kind: AskKind, text: &str, spoken: &str, wait: Duration) -> bool {
+    /// Put a yes/no question to the user and wait for the answer: drawn on the screen with Yes and
+    /// No buttons (also in the window), answered by a click or by saying yes or no.
+    fn ask(&self, kind: AskKind, text: &str, wait: Duration) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();
         *self.pending.lock().unwrap() = Some(tx);
         hold_takeover(true);
         self.send(Event::Ask { kind, text: text.to_string() });
-        self.say(spoken);
+        bj_platform::overlay::ask(text);
         diary::write("ask", json!({ "kind": format!("{kind:?}"), "text": text }));
         let got = rx.recv_timeout(wait);
         diary::write("answer", json!({ "yes": got.as_ref().ok(), "timed_out": got.is_err() }));
         let yes = got.unwrap_or(false);
         self.pending.lock().unwrap().take();
+        bj_platform::overlay::note_hide();
         hold_takeover(false);
         self.send(Event::AskDone);
         yes
@@ -346,6 +349,17 @@ fn target_window(p: &mut dyn Platform) -> Option<WindowInfo> {
     p.windows().ok()?.into_iter().find(|w| w.pid != me && !w.title.is_empty())
 }
 
+/// A failure reason as one readable sentence (no error chains, ids or quotes of raw steps).
+fn plain_reason(why: &str) -> String {
+    let w = why.split(": caused by").next().unwrap_or(why);
+    let w = w.split("\n").next().unwrap_or(w).trim();
+    let mut out: String = w.chars().take(220).collect();
+    if w.chars().count() > 220 {
+        out.push('…');
+    }
+    out
+}
+
 fn speakable(reason: &str) -> String {
     let r = reason.replace(['"', '\u{201c}', '\u{201d}'], "");
     let r = r.split(" (").next().unwrap_or(&r).split('\n').next().unwrap_or("").to_string();
@@ -380,6 +394,9 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                     continue;
                 }
                 diary::write("run", json!({ "id": job.id, "intent": job.intent, "verify_first": job.verify.is_some() }));
+                // A new request: an open question from the last one is over, and so is its note.
+                shared.follow.lock().unwrap().take();
+                bj_platform::overlay::note_hide();
                 shared.steer.lock().unwrap().clear();
                 let planner: Option<Arc<dyn Planner>> = shared.planner.lock().unwrap().clone();
                 shared.busy.store(true, Ordering::SeqCst);
@@ -390,7 +407,7 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                         Some(a) => format!("Did you say “{}”? (or “{}”)", job.intent, a.trim_end_matches('.')),
                         None => format!("Did you say “{}”?", job.intent),
                     };
-                    let ok = shared.ask(AskKind::Verify, &text, &format!("Did you say: {}?", job.intent), Duration::from_secs(10));
+                    let ok = shared.ask(AskKind::Verify, &text, Duration::from_secs(10));
                     if !ok {
                         shared.busy.store(false, Ordering::SeqCst);
                         shared.send(Event::Finished { id: job.id, outcome: "Cancelled: not what you said".into(), ok: false, route: "", ms: 0 });
@@ -399,7 +416,7 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                 }
                 let sh = shared.clone();
                 let confirm: bj_exec::ConfirmFn = Box::new(move |reason: &str| {
-                    sh.ask(AskKind::Risky, &format!("OK to {reason}?"), &format!("Should I {}? Say yes or no.", speakable(reason)), Duration::from_secs(20))
+                    sh.ask(AskKind::Risky, &format!("Should I {}?", speakable(reason)), Duration::from_secs(20))
                 });
                 let cfg = *shared.run.lock().unwrap();
                 let sh = shared.clone();
@@ -424,7 +441,9 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                             bj_exec::RunEvent::At(n) => sh.send(Event::At { id, n }),
                             bj_exec::RunEvent::Learned(f) => {
                                 diary::write("learned", json!({ "id": id, "fact": f }));
-                                sh.send(Event::Info(format!("Got it, I'll remember: {}", f.trim_start_matches("The user's ").trim_start_matches("The user "))));
+                                let t = format!("Got it, I'll remember: {}", f.trim_start_matches("The user's ").trim_start_matches("The user "));
+                                sh.say(&t);
+                                sh.send(Event::Info(t));
                             }
                             bj_exec::RunEvent::Say(t) => {
                                 sh.say(&t);
@@ -444,11 +463,11 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                 if let Ok((Outcome::Asked(q), _)) = &res {
                     if let Some(name) = q.strip_prefix("Did you mean “").and_then(|r| r.strip_suffix("”?")) {
                         let name = name.to_string();
-                        let yes = shared.ask(AskKind::Verify, q, &format!("Did you mean {name}?"), Duration::from_secs(10));
+                        let yes = shared.ask(AskKind::Verify, q, Duration::from_secs(10));
                         if yes {
                             let sh = shared.clone();
                             let confirm: bj_exec::ConfirmFn = Box::new(move |reason: &str| {
-                                sh.ask(AskKind::Risky, &format!("OK to {reason}?"), &format!("Should I {}? Say yes or no.", speakable(reason)), Duration::from_secs(20))
+                                sh.ask(AskKind::Risky, &format!("Should I {}?", speakable(reason)), Duration::from_secs(20))
                             });
                             let intent = format!("open {name}");
                             shared.send(Event::Step { id, text: intent.clone() });
@@ -470,7 +489,7 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                             "esc" => "Stopped (Esc)",
                             _ => "Stopped",
                         };
-                        shared.say("Stopped.");
+                        shared.say(why);
                         (why.to_string(), false, r)
                     }
                     Ok((Outcome::Asked(q), r)) => {
@@ -481,15 +500,19 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                             question: q.clone(),
                             until: Instant::now() + Duration::from_secs(FOLLOW_SECS),
                         });
-                        shared.say(&q);
+                        bj_platform::overlay::note(&q, FOLLOW_SECS * 1000);
                         (format!("Question: {q}"), false, r)
                     }
                     Ok((Outcome::Failed(why), r)) => {
-                        shared.say(if why.contains("declined") { "Okay, I didn't do it." } else { "Sorry, that didn't work." });
+                        if why.contains("declined") {
+                            shared.say("Okay, I didn't do it.");
+                        } else if !why.contains("not what you") {
+                            shared.say(&format!("Couldn't do that: {}", plain_reason(&why)));
+                        }
                         (format!("Not done: {why}"), false, r)
                     }
                     Err(e) => {
-                        shared.say("Sorry, something went wrong.");
+                        shared.say(&format!("Something went wrong: {}", plain_reason(&format!("{e:#}"))));
                         (format!("Error: {e:#}"), false, "ai")
                     }
                 };
@@ -736,7 +759,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     Heard::WakeOnly => String::new(),
                 };
                 // 3. The answer to a question bungeejump asked ("What should it say?").
-                if let Some(f) = shared.follow_up() {
+                if let Some(f) = shared.follow_up().filter(|_| !starts_new_task(&words)) {
                     if !words.trim().is_empty() {
                         shared.follow.lock().unwrap().take();
                         shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
@@ -810,6 +833,18 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
             }
         })
         .expect("spawn voice");
+}
+
+/// A new, standalone request ("open the camera app", "go to gmail"), even when said while a
+/// question is open: it is run on its own, not taken as the answer.
+pub fn starts_new_task(cmd: &str) -> bool {
+    let c = cmd.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    const VERBS: &[&str] = &["open ", "launch ", "close ", "quit ", "play ", "search ", "go to ", "switch to ", "take me to ",
+        "pause", "stop", "mute", "unmute", "volume ", "scroll ", "go back", "minimize", "maximize", "lock "];
+    VERBS.iter().any(|v| {
+        let v = v.trim();
+        c == v || c.starts_with(&format!("{v} "))
+    }) && !c.starts_with("open with ")
 }
 
 /// Does this, said while a task runs, correct that task rather than start a new one?
@@ -997,6 +1032,17 @@ mod tests {
     fn an_answer_goes_back_with_its_question() {
         let f = FollowUp { intent: "draft an email".into(), question: "What should it say?".into(), until: Instant::now() };
         assert_eq!(f.with_answer(" tell amma I'll be late "), "draft an email\nYou asked: “What should it say?” The user answered: “tell amma I'll be late”");
+    }
+
+    #[test]
+    fn new_tasks_are_not_answers() {
+        assert!(starts_new_task("Open Camera app."));
+        assert!(starts_new_task("go to gmail"));
+        assert!(starts_new_task("stop"));
+        assert!(!starts_new_task("tell amma I'll be late"));
+        assert!(!starts_new_task("start by saying hello"));
+        assert!(!starts_new_task("the second one"));
+        assert!(!starts_new_task("stopwatch app is fine"));
     }
 
     #[test]

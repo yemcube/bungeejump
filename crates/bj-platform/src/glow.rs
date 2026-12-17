@@ -6,11 +6,15 @@
 //!   springs over to it instead of blinking out and in.
 //! - the working aura: a faint glow along the edges of the screen while a task runs, with colour
 //!   slowly flowing around it.
+//! - the note: how bungeejump talks back. A dark glass card near the top of the screen with the
+//!   answer, question or problem in large text (it grows with the text); questions get Yes and No
+//!   buttons that can be clicked, or answered by voice.
 //! Everything runs on one thread; nothing is drawn (and the thread sleeps) when nothing shows.
 //! With animations turned off in Windows, things fade in and out without moving.
 
 use super::Rect;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -24,6 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 enum Cmd {
     Target { rect: Rect, label: String, ms: u64 },
     Working(bool),
+    Note { text: String, ask: bool, ms: u64 },
+    NoteHide,
 }
 
 static TX: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
@@ -52,6 +58,47 @@ pub fn working(on: bool) {
     }
     send(Cmd::Working(on));
 }
+
+/// Show `text` on screen for `ms` (replacing the note that is up).
+pub fn note(text: String, ms: u64) {
+    if notes_off() || text.trim().is_empty() {
+        return;
+    }
+    send(Cmd::Note { text, ask: false, ms });
+}
+
+/// Show a yes/no question with clickable Yes and No buttons until [`note_hide`]. A click calls
+/// the function given to [`on_answer`].
+pub fn ask(text: String) {
+    if notes_off() {
+        return;
+    }
+    send(Cmd::Note { text, ask: true, ms: 0 });
+}
+
+pub fn note_hide() {
+    if notes_off() {
+        return;
+    }
+    send(Cmd::NoteHide);
+}
+
+/// Where a click on Yes (true) or No (false) goes.
+pub fn on_answer(f: Box<dyn Fn(bool) + Send + Sync>) {
+    let _ = ANSWER.set(f);
+}
+
+fn notes_off() -> bool {
+    std::env::var_os("BJ_NO_NOTES").is_some()
+}
+
+static ANSWER: OnceLock<Box<dyn Fn(bool) + Send + Sync>> = OnceLock::new();
+/// The note's buttons in its window's pixels (left, top, right, bottom): Yes, No.
+static BUTTONS: Mutex<[(i32, i32, i32, i32); 2]> = Mutex::new([(0, 0, 0, 0); 2]);
+/// A question is up and not answered yet.
+static ASKING: AtomicBool = AtomicBool::new(false);
+/// The button under the mouse: -1 none, 0 Yes, 1 No.
+static HOVER: AtomicI32 = AtomicI32::new(-1);
 
 // ---------------------------------------------------------------------------------------------
 // Colour and maths helpers. Pixels are premultiplied BGRA (what UpdateLayeredWindow wants).
@@ -195,14 +242,19 @@ struct Layer {
 }
 
 const CLASS: PCWSTR = w!("bjGlow");
+const NOTE_CLASS: PCWSTR = w!("bjNote");
 
 impl Layer {
     fn new() -> Option<Layer> {
+        Layer::with_class(CLASS)
+    }
+
+    fn with_class(class: PCWSTR) -> Option<Layer> {
         unsafe {
             let hinst = GetModuleHandleW(None).ok()?;
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                CLASS,
+                class,
                 PCWSTR::null(),
                 WS_POPUP,
                 0,
@@ -278,6 +330,15 @@ impl Layer {
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 self.shown = true;
             }
+        }
+    }
+
+    /// Clicks pass through (the default), or land on this window (a question's buttons).
+    fn click_through(&self, on: bool) {
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let t = WS_EX_TRANSPARENT.0 as isize;
+            let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, if on { ex | t } else { ex & !t });
         }
     }
 
@@ -639,6 +700,408 @@ impl Ring {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The note: bungeejump's replies, drawn on the screen instead of spoken.
+
+/// `s` word-wrapped to at most `max_w` pixels, as a coverage mask (GDI, Segoe UI).
+fn render_block(s: &str, px: i32, weight: i32, max_w: i32) -> Option<Text> {
+    let mut buf: Vec<u16> = s.encode_utf16().collect();
+    if buf.is_empty() {
+        return None;
+    }
+    let fmt = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let font = CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, w!("Segoe UI"));
+        let old_font = SelectObject(dc, font.into());
+        let mut rc = RECT { left: 0, top: 0, right: max_w.max(10), bottom: 0 };
+        DrawTextW(dc, &mut buf, &mut rc, fmt | DT_CALCRECT);
+        let (w, h) = (rc.right.max(1) + 2, rc.bottom.max(1));
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        let mut bits = std::ptr::null_mut();
+        let out = match CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) => {
+                let old_bmp = SelectObject(dc, bmp.into());
+                SetBkMode(dc, OPAQUE);
+                SetBkColor(dc, COLORREF(0));
+                SetTextColor(dc, COLORREF(0x00FF_FFFF));
+                let mut r = RECT { left: 1, top: 0, right: w, bottom: h };
+                DrawTextW(dc, &mut buf, &mut r, fmt);
+                let _ = GdiFlush();
+                let src = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
+                let cov = src.iter().map(|p| ((p >> 8) & 0xFF) as u8).collect();
+                SelectObject(dc, old_bmp);
+                let _ = DeleteObject(bmp.into());
+                Some(Text { w, h, cov })
+            }
+            Err(_) => None,
+        };
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(dc);
+        out
+    }
+}
+
+/// Like [`render_block`], cut with "…" so it is at most `max_h` pixels tall.
+fn render_fitting(s: &str, px: i32, weight: i32, max_w: i32, max_h: i32) -> Option<Text> {
+    let mut t = render_block(s, px, weight, max_w)?;
+    let chars: Vec<char> = s.chars().collect();
+    let mut n = chars.len();
+    while t.h > max_h && n > 20 {
+        n = n * 85 / 100;
+        let cut: String = chars[..n].iter().collect::<String>().trim_end().to_string() + "…";
+        t = render_block(&cut, px, weight, max_w)?;
+    }
+    Some(t)
+}
+
+/// Coverage of `t` drawn with its top-left at (x0, y0), at pixel (x, y).
+fn cov_at(t: &Text, x0: i32, y0: i32, x: usize, y: usize) -> f32 {
+    let (tx, ty) = (x as i32 - x0, y as i32 - y0);
+    if tx >= 0 && ty >= 0 && tx < t.w && ty < t.h {
+        t.cov[(ty * t.w + tx) as usize] as f32 / 255.0
+    } else {
+        0.0
+    }
+}
+
+struct Note {
+    layer: Option<Layer>,
+    text: Option<Text>,
+    yes: Option<Text>,
+    no: Option<Text>,
+    hint: Option<Text>,
+    ask: bool,
+    on: bool,
+    vis: f32,
+    until: Option<Instant>,
+    scale: f32,
+    /// Window position on the screen and size (the card plus room for its shadow).
+    pos: (i32, i32),
+    size: (i32, i32),
+    margin: f32,
+    /// Buttons: left, top, width, height in window pixels.
+    btn: [(f32, f32, f32, f32); 2],
+    hover: i32,
+    dirty: bool,
+}
+
+impl Note {
+    fn new() -> Note {
+        Note {
+            layer: None,
+            text: None,
+            yes: None,
+            no: None,
+            hint: None,
+            ask: false,
+            on: false,
+            vis: 0.0,
+            until: None,
+            scale: 1.0,
+            pos: (0, 0),
+            size: (0, 0),
+            margin: 0.0,
+            btn: [(0.0, 0.0, 0.0, 0.0); 2],
+            hover: -1,
+            dirty: false,
+        }
+    }
+
+    /// Shown, fading or waiting for a click: the loop must keep coming back.
+    fn alive(&self) -> bool {
+        self.on || self.vis > 0.0
+    }
+
+    /// Fading in or out (or redrawing): the loop runs at frame rate.
+    fn animating(&self) -> bool {
+        (self.on && self.vis < 1.0) || (!self.on && self.vis > 0.0) || self.dirty
+    }
+
+    /// How long the loop may sleep before the note needs it.
+    fn wake_in(&self) -> Option<Duration> {
+        if !self.alive() {
+            return None;
+        }
+        if self.ask {
+            return Some(Duration::from_millis(30)); // keep the buttons' clicks and hover flowing
+        }
+        self.until.map(|u| u.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
+    }
+
+    fn set(&mut self, text: &str, ask: bool, ms: u64) {
+        if self.layer.is_none() {
+            self.layer = Layer::with_class(NOTE_CLASS);
+        }
+        // The screen the user is working on: the foreground window's, else the mouse's.
+        let anchor = unsafe {
+            let fg = GetForegroundWindow();
+            let mut r = RECT::default();
+            if !fg.is_invalid() && GetWindowRect(fg, &mut r).is_ok() && r.right > r.left {
+                r
+            } else {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                RECT { left: p.x, top: p.y, right: p.x + 1, bottom: p.y + 1 }
+            }
+        };
+        let (mon, s) = monitor_of(anchor);
+        self.scale = s;
+        let (mw, mh) = ((mon.right - mon.left) as f32, (mon.bottom - mon.top) as f32);
+        let long = text.chars().count() > 180;
+        let pad_x = 24.0 * s;
+        let pad_y = 18.0 * s;
+        let dot_room = 22.0 * s;
+        let max_text_w = ((if long { 780.0 } else { 580.0 }) * s).min(mw * 0.62 - 2.0 * pad_x - dot_room).max(160.0 * s);
+        self.text = render_fitting(text.trim(), (19.0 * s).round() as i32, 500, max_text_w as i32, (mh * 0.5) as i32);
+        let (tw, th) = self.text.as_ref().map(|t| (t.w as f32, t.h as f32)).unwrap_or((0.0, 0.0));
+        self.ask = ask;
+        let (bh, gap) = (34.0 * s, 10.0 * s);
+        let mut row_w = 0.0;
+        if ask {
+            self.yes = render_text("Yes", (15.0 * s).round() as i32);
+            self.no = render_text("No", (15.0 * s).round() as i32);
+            self.hint = render_text("or say yes / no", (13.0 * s).round() as i32);
+            let bw = |t: &Option<Text>| t.as_ref().map(|t| t.w as f32 + 40.0 * s).unwrap_or(80.0 * s).max(84.0 * s);
+            row_w = bw(&self.yes) + gap + bw(&self.no) + 14.0 * s + self.hint.as_ref().map(|t| t.w as f32).unwrap_or(0.0);
+        }
+        let card_w = (tw + dot_room + 2.0 * pad_x).max(row_w + 2.0 * pad_x + dot_room).max(260.0 * s);
+        let card_h = pad_y + th + if ask { 16.0 * s + bh } else { 0.0 } + pad_y;
+        self.margin = 26.0 * s;
+        let (ww, wh) = ((card_w + 2.0 * self.margin).ceil() as i32, (card_h + 2.0 * self.margin).ceil() as i32);
+        self.size = (ww, wh);
+        self.pos = (mon.left + ((mw - ww as f32) / 2.0) as i32, mon.top + (mh * 0.07) as i32 - self.margin as i32);
+        if ask {
+            let bw = |t: &Option<Text>| t.as_ref().map(|t| t.w as f32 + 40.0 * s).unwrap_or(80.0 * s).max(84.0 * s);
+            let top = self.margin + pad_y + th + 16.0 * s;
+            let l = self.margin + pad_x + dot_room;
+            let yw = bw(&self.yes);
+            self.btn = [(l, top, yw, bh), (l + yw + gap, top, bw(&self.no), bh)];
+            let mut b = BUTTONS.lock().unwrap();
+            for (i, (bl, bt, bw, bh)) in self.btn.iter().enumerate() {
+                b[i] = (*bl as i32, *bt as i32, (*bl + *bw) as i32, (*bt + *bh) as i32);
+            }
+        }
+        ASKING.store(ask, Ordering::SeqCst);
+        HOVER.store(-1, Ordering::SeqCst);
+        self.hover = -1;
+        if let Some(l) = &self.layer {
+            l.click_through(!ask);
+        }
+        self.until = if ask { None } else { Some(Instant::now() + Duration::from_millis(ms.max(1500))) };
+        self.on = true;
+        self.dirty = true;
+    }
+
+    fn hide(&mut self) {
+        ASKING.store(false, Ordering::SeqCst);
+        if let Some(l) = &self.layer {
+            l.click_through(true);
+        }
+        self.on = false;
+    }
+
+    fn tick(&mut self, dt: f32, motion: bool) {
+        if self.on && self.until.is_some_and(|u| Instant::now() >= u) {
+            self.hide();
+        }
+        // Answered by a click: the window stops taking clicks at once.
+        if self.ask && self.on && !ASKING.load(Ordering::SeqCst) {
+            if let Some(l) = &self.layer {
+                l.click_through(true);
+            }
+        }
+        let goal = if self.on { 1.0 } else { 0.0 };
+        let rate = if motion { dt / 0.18 } else { dt / 0.12 };
+        if self.vis < goal {
+            self.vis = (self.vis + rate).min(1.0);
+            self.dirty = true;
+        } else if self.vis > goal {
+            self.vis = (self.vis - rate).max(0.0);
+            self.dirty = true;
+        }
+        let h = HOVER.load(Ordering::Relaxed);
+        if h != self.hover {
+            self.hover = h;
+            self.dirty = true;
+        }
+    }
+
+    fn render(&mut self, motion: bool) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let vis = self.vis;
+        let s = self.scale;
+        let (w, h) = self.size;
+        let margin = self.margin;
+        let Some(layer) = self.layer.as_mut() else { return };
+        if vis <= 0.0 {
+            layer.hide();
+            return;
+        }
+        if !layer.begin(w, h) {
+            return;
+        }
+        let stride = layer.stride();
+        let px = layer.pixels();
+        let (cw, ch) = (w as f32 - 2.0 * margin, h as f32 - 2.0 * margin);
+        let (cx, cy, hx, hy) = (w as f32 / 2.0, h as f32 / 2.0, cw / 2.0, ch / 2.0);
+        let radius = 16.0 * s;
+        let pad_x = 24.0 * s;
+        let pad_y = 18.0 * s;
+        let text_x = (margin + pad_x + 22.0 * s).round() as i32;
+        let text_y = (margin + pad_y).round() as i32;
+        let dot = (margin + pad_x + 6.0 * s, margin + pad_y + 13.0 * s);
+        let a = ease_out(vis);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let d = sdf(fx, fy, cx, cy, hx, hy, radius);
+                // A soft shadow, a little below the card.
+                let ds = sdf(fx, fy, cx, cy + 4.0 * s, hx, hy, radius);
+                let shadow = if ds > 0.0 { gauss(ds, 11.0 * s) * 0.34 } else { 0.34 };
+                let body = clamp01(0.5 - d);
+                let mut p = Px::rgb((0.0, 0.0, 0.0), shadow * (1.0 - body));
+                if body > 0.0 {
+                    let rim = clamp01(1.0 - (d + 1.0).abs()) * clamp01((cy - fy) / hy + 0.3);
+                    p = p.over(Px::rgb(mix3(INK, TEAL, rim * 0.7), body * 0.93));
+                    let dd = ((fx - dot.0).powi(2) + (fy - dot.1).powi(2)).sqrt() - 4.0 * s;
+                    p = p.over(Px::rgb(MINT, clamp01(0.5 - dd)));
+                    p = p.add(TEAL, gauss(dd.max(0.0), 4.0 * s) * 0.25 * body);
+                    if let Some(t) = &self.text {
+                        let c = cov_at(t, text_x, text_y, x, y);
+                        if c > 0.0 {
+                            p = p.over(Px::rgb(SNOW, c * body));
+                        }
+                    }
+                    if self.ask {
+                        for (i, (bl, bt, bw, bh)) in self.btn.iter().enumerate() {
+                            let bd = sdf(fx, fy, bl + bw / 2.0, bt + bh / 2.0, bw / 2.0, bh / 2.0, bh / 2.0);
+                            let ba = clamp01(0.5 - bd);
+                            if ba <= 0.0 {
+                                continue;
+                            }
+                            let hot = self.hover == i as i32;
+                            let (fill, fa, ink) = if i == 0 {
+                                (if hot { MINT } else { TEAL }, 1.0, INK)
+                            } else {
+                                (SNOW, if hot { 0.22 } else { 0.12 }, SNOW)
+                            };
+                            p = p.over(Px::rgb(fill, ba * fa));
+                            if i == 1 {
+                                let edge = clamp01(1.0 - (bd + 0.75).abs());
+                                p = p.over(Px::rgb(SNOW, edge * 0.35));
+                            }
+                            let label = if i == 0 { &self.yes } else { &self.no };
+                            if let Some(t) = label {
+                                let lx = (bl + (bw - t.w as f32) / 2.0).round() as i32;
+                                let ly = (bt + (bh - t.h as f32) / 2.0).round() as i32;
+                                let c = cov_at(t, lx, ly, x, y);
+                                if c > 0.0 {
+                                    p = p.over(Px::rgb(ink, c * ba));
+                                }
+                            }
+                        }
+                        if let Some(t) = &self.hint {
+                            let (bl, bt, bw, bh) = self.btn[1];
+                            let lx = (bl + bw + 14.0 * s).round() as i32;
+                            let ly = (bt + (bh - t.h as f32) / 2.0).round() as i32;
+                            let c = cov_at(t, lx, ly, x, y);
+                            if c > 0.0 {
+                                p = p.over(Px::rgb((0.62, 0.74, 0.71), c * body));
+                            }
+                        }
+                    }
+                }
+                if p.a > 0.002 {
+                    px[y * stride + x] = Px { r: p.r * a, g: p.g * a, b: p.b * a, a: p.a * a }.pack();
+                }
+            }
+        }
+        // Test hook: BJ_NOTE_DUMP=<file.png> saves the finished card, over grey, once.
+        if vis >= 1.0 {
+            if let Some(path) = std::env::var_os("BJ_NOTE_DUMP") {
+                let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let p = px[y * stride + x];
+                        let a = (p >> 24) as f32 / 255.0;
+                        let bg = 0.55 * (1.0 - a);
+                        let c = |v: u32| ((v as f32 / 255.0 + bg).min(1.0) * 255.0) as u8;
+                        rgb.extend_from_slice(&[c((p >> 16) & 0xFF), c((p >> 8) & 0xFF), c(p & 0xFF)]);
+                    }
+                }
+                let mut out = vec![];
+                {
+                    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+                    enc.set_color(png::ColorType::Rgb);
+                    enc.set_depth(png::BitDepth::Eight);
+                    if let Ok(mut wr) = enc.write_header() {
+                        let _ = wr.write_image_data(&rgb);
+                    }
+                }
+                let _ = std::fs::write(path, out);
+            }
+        }
+        // It rises a few pixels as it appears.
+        let rise = if motion { ((1.0 - a) * 10.0 * s) as i32 } else { 0 };
+        layer.present(self.pos.0, self.pos.1 + rise);
+    }
+}
+
+/// Which button is at (x, y) of the note's window: 0 Yes, 1 No, -1 none.
+fn button_at(x: i32, y: i32) -> i32 {
+    if !ASKING.load(Ordering::SeqCst) {
+        return -1;
+    }
+    let b = BUTTONS.lock().unwrap();
+    for (i, (l, t, r, bt)) in b.iter().enumerate() {
+        if x >= *l && x < *r && y >= *t && y < *bt {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+unsafe extern "system" fn note_proc(h: HWND, m: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    let xy = || ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+    match m {
+        // Clicking the note never takes the focus from the app the user is in.
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR if HOVER.load(Ordering::Relaxed) >= 0 => {
+            if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                SetCursor(Some(c));
+                return LRESULT(1);
+            }
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = xy();
+            HOVER.store(button_at(x, y), Ordering::Relaxed);
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = xy();
+            let b = button_at(x, y);
+            if b >= 0 && ASKING.swap(false, Ordering::SeqCst) {
+                if let Some(f) = ANSWER.get() {
+                    f(b == 0);
+                }
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(h, m, wp, lp)
+}
+
+// ---------------------------------------------------------------------------------------------
 // The working aura: four thin strips along the screen's edges.
 
 struct Aura {
@@ -798,31 +1261,46 @@ fn run(rx: Receiver<Cmd>) {
         if let Ok(hinst) = GetModuleHandleW(None) {
             let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: CLASS, ..Default::default() };
             RegisterClassW(&wc);
+            let wc = WNDCLASSW { lpfnWndProc: Some(note_proc), hInstance: hinst.into(), lpszClassName: NOTE_CLASS, ..Default::default() };
+            RegisterClassW(&wc);
         }
     }
     let mut ring = Ring::new();
     let mut aura = Aura::new();
+    let mut note = Note::new();
     let mut last = Instant::now();
     let mut aura_drawn = Instant::now() - Duration::from_secs(1);
     let mut motion = animations_on();
     loop {
-        let busy = ring.alive || aura.alive;
+        let busy = ring.alive || aura.alive || note.animating();
         let first = if busy {
             rx.try_recv().ok()
         } else {
-            match rx.recv() {
-                Ok(c) => {
-                    motion = animations_on();
-                    last = Instant::now();
-                    Some(c)
-                }
-                Err(_) => return,
+            // Idle: sleep until a command comes, or until the note needs the loop (its time is up,
+            // or a question's buttons need their clicks handled).
+            let got = match note.wake_in() {
+                Some(d) => match rx.recv_timeout(d) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+                None => match rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => return,
+                },
+            };
+            if got.is_some() {
+                motion = animations_on();
             }
+            last = Instant::now();
+            got
         };
         for c in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
             match c {
                 Cmd::Target { rect, label, ms } => ring.set(rect, label, ms, motion),
                 Cmd::Working(on) => aura.set(on),
+                Cmd::Note { text, ask, ms } => note.set(&text, ask, ms),
+                Cmd::NoteHide => note.hide(),
             }
         }
         let now = Instant::now();
@@ -830,7 +1308,9 @@ fn run(rx: Receiver<Cmd>) {
         last = now;
         ring.tick(dt, motion);
         aura.tick(dt);
+        note.tick(dt, motion);
         ring.render(motion);
+        note.render(motion);
         // The aura moves slowly: 30 frames a second is plenty.
         if aura.alive && now.duration_since(aura_drawn) >= Duration::from_millis(32) {
             aura.render(motion);
@@ -849,7 +1329,7 @@ fn run(rx: Receiver<Cmd>) {
                 std::thread::sleep(Duration::from_millis(16));
                 break;
             }
-            if Instant::now().duration_since(now) >= Duration::from_millis(14) || !(ring.alive || aura.alive) {
+            if Instant::now().duration_since(now) >= Duration::from_millis(14) || !(ring.alive || aura.alive || note.animating()) {
                 break;
             }
         }

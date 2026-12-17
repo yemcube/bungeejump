@@ -49,6 +49,25 @@ pub mod kill {
 
 #[cfg(windows)]
 mod glow;
+#[cfg(windows)]
+#[path = "camera.rs"]
+mod cam;
+
+/// One photo from the user's webcam.
+pub mod camera {
+    /// PNG bytes and size, at most `max_w` wide. Opens the camera for about a second.
+    pub fn photo(max_w: u32) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+        #[cfg(windows)]
+        {
+            crate::cam::photo(max_w)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = max_w;
+            anyhow::bail!("the camera is not supported on this platform yet")
+        }
+    }
+}
 
 /// The glow along the screen's edges while a task runs (Windows; elsewhere nothing yet).
 pub mod overlay {
@@ -64,6 +83,35 @@ pub mod overlay {
         crate::glow::working(on);
         #[cfg(not(windows))]
         let _ = on;
+    }
+    /// Draw `text` on the user's screen for `ms` (bungeejump's way of talking back).
+    pub fn note(text: &str, ms: u64) {
+        #[cfg(windows)]
+        crate::glow::note(text.to_string(), ms);
+        #[cfg(not(windows))]
+        let _ = (text, ms);
+    }
+    /// How long a note of this text stays up: long enough to read it.
+    pub fn read_ms(text: &str) -> u64 {
+        (2200 + 60 * text.chars().count() as u64).clamp(3500, 20000)
+    }
+    /// Show a yes/no question with Yes and No buttons until [`note_hide`].
+    pub fn ask(text: &str) {
+        #[cfg(windows)]
+        crate::glow::ask(text.to_string());
+        #[cfg(not(windows))]
+        let _ = text;
+    }
+    pub fn note_hide() {
+        #[cfg(windows)]
+        crate::glow::note_hide();
+    }
+    /// Where a click on the question's Yes (true) or No (false) goes.
+    pub fn on_answer(f: Box<dyn Fn(bool) + Send + Sync>) {
+        #[cfg(windows)]
+        crate::glow::on_answer(f);
+        #[cfg(not(windows))]
+        let _ = f;
     }
 }
 
@@ -288,6 +336,11 @@ pub trait Platform {
     fn perform(&mut self, el: ElementRef, action: &Action) -> Result<Performed>;
 
     fn inject_text(&mut self, text: &str) -> Result<()>;
+    /// Paste `text` with ctrl+v wherever the focus is (a design canvas, not only text fields),
+    /// keeping the user's clipboard: what was on it comes back afterwards.
+    fn paste_anywhere(&mut self, _text: &str) -> Result<()> {
+        anyhow::bail!("pasting is not supported on this platform")
+    }
     /// Chord such as "ctrl+shift+s", "enter", "alt+f4".
     fn inject_keys(&mut self, chord: &str) -> Result<()>;
     fn click(&mut self, x: i32, y: i32) -> Result<()>;

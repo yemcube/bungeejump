@@ -40,6 +40,7 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
     "Win32_Media_Speech",
+    "Win32_Media_MediaFoundation",
     "Win32_System_Diagnostics_Debug",
 ] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

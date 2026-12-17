@@ -819,6 +819,13 @@ impl Platform for WinPlatform {
         type_keys(text)
     }
 
+    fn paste_anywhere(&mut self, text: &str) -> Result<()> {
+        // A canvas has no value to watch: give the app a second to read the clipboard (web apps
+        // read it in their paste handler, then parse), then put the user's clipboard back.
+        let start = Instant::now();
+        clipboard::paste_text(text, |chord| self.inject_keys(chord), move || Some(start.elapsed() >= Duration::from_millis(1100)))
+    }
+
     fn inject_keys(&mut self, chord: &str) -> Result<()> {
         let parts: Vec<String> = chord.split('+').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
         if parts.is_empty() {

@@ -442,7 +442,6 @@ impl App {
             next_id: Default::default(),
             ctx: cc.egui_ctx.clone(),
             events: etx,
-            speaker: bj_voice::tts::Speaker::new(mute, true),
             run: Mutex::new(settings.run_cfg()),
             wake_now: AtomicBool::new(false),
             planner: Mutex::new(None),
@@ -457,6 +456,13 @@ impl App {
             cancel_below: Default::default(),
             steer: Default::default(),
         });
+        // A click on the on-screen question's Yes or No answers it.
+        {
+            let sh = shared.clone();
+            bj_platform::overlay::on_answer(Box::new(move |yes| {
+                sh.answer(yes);
+            }));
+        }
         match settings.listen {
             0 => shared.set_paused(true),
             2 => shared.set_hands_free(true),
@@ -576,7 +582,7 @@ impl App {
         let id = self.shared.id();
         self.push_item(id, intent.clone(), Source::Typed, None);
         // Typed while bungeejump waits for an answer ("What should it say?"): that answer.
-        let follow = self.shared.follow.lock().unwrap().take().filter(|f| Instant::now() < f.until);
+        let follow = self.shared.follow.lock().unwrap().take().filter(|f| Instant::now() < f.until && !agent::starts_new_task(&intent));
         diary::write("typed", serde_json::json!({ "id": id, "text": intent, "answer_to": follow.as_ref().map(|f| f.question.clone()) }));
         let full = match follow {
             Some(f) => f.with_answer(&intent),
@@ -798,6 +804,9 @@ impl App {
                 }
                 Event::Ask { kind, text } => {
                     self.ask = Some((kind, text, Instant::now()));
+                    // Windows draws the question with its buttons on the screen; elsewhere the
+                    // window comes up to show it.
+                    #[cfg(not(windows))]
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
                 Event::AskDone => self.ask = None,
@@ -2040,10 +2049,6 @@ impl App {
                 ui::divider(ui, &t);
                 ui::row(ui, "Small speech model", "For PCs without an NVIDIA GPU (less accurate)", &t, |ui| {
                     ui::toggle(ui, &mut s.fast_model, &t);
-                });
-                ui::divider(ui, &t);
-                ui::row(ui, "Spoken replies", "Read questions and errors aloud", &t, |ui| {
-                    ui::toggle(ui, &mut s.speak, &t);
                 });
             });
             ui.add_space(20.0);

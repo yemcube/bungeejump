@@ -12,9 +12,11 @@
 //!   bj mcp                                       MCP server on stdio (confirmations via a native dialog)
 //!   bj bench [ARGS]                              run the benchmark and write the report
 //!   bj memory [list|clear]                       show or clear run memory
-//!   bj listen [--mic NAME] [--model PATH] [--wake] [--cpu] [--no-speak]   hands-free voice (just talk; --wake: only "Bungee, ...")
+//!   bj listen [--mic NAME] [--model PATH] [--wake] [--cpu] [--speak]   hands-free voice (just talk; --wake: only "Bungee, ...")
 //!   bj listen --mics                             list microphones
 //!   bj listen --file SPEECH.wav [--dry]          transcribe a recording (and run it unless --dry)
+//!   bj note "text" [--ask]                       show a reply (or a yes/no question) on the screen
+//!   bj camera OUT.png                            take one photo with the webcam
 
 use anyhow::{anyhow, bail, Result};
 use bj_exec::{Executor, Options, Outcome};
@@ -143,6 +145,38 @@ fn real_main() -> Result<()> {
         std::thread::sleep(Duration::from_millis(ms));
     }
     match args[0].as_str() {
+        // Show what bungeejump draws on the screen to talk back (a check of the overlay).
+        "note" => {
+            let ask = args.iter().any(|a| a == "--ask");
+            let text = args[1..].iter().filter(|a| *a != "--ask").cloned().collect::<Vec<_>>().join(" ");
+            if ask {
+                let (tx, rx) = std::sync::mpsc::channel();
+                bj_platform::overlay::on_answer(Box::new(move |yes| {
+                    let _ = tx.send(yes);
+                }));
+                bj_platform::overlay::ask(&text);
+                match rx.recv_timeout(Duration::from_secs(20)) {
+                    Ok(yes) => println!("answered: {}", if yes { "yes" } else { "no" }),
+                    Err(_) => println!("no answer"),
+                }
+                bj_platform::overlay::note_hide();
+                std::thread::sleep(Duration::from_millis(400));
+            } else {
+                let ms = bj_platform::overlay::read_ms(&text);
+                bj_platform::overlay::note(&text, ms);
+                std::thread::sleep(Duration::from_millis(ms + 500));
+            }
+            return Ok(());
+        }
+        // One photo from the webcam, to check the camera works.
+        "camera" => {
+            let out = args.get(1).ok_or_else(|| anyhow!("usage: bj camera OUT.png"))?;
+            let t = Instant::now();
+            let (png, w, h) = bj_platform::camera::photo(960)?;
+            std::fs::write(out, &png)?;
+            println!("{w}x{h}, {} kB, {} ms", png.len() / 1024, t.elapsed().as_millis());
+            return Ok(());
+        }
         "bench" => {
             let root = repo_root();
             let py = root.join("bench").join("planner").join(".venv").join("Scripts").join("python.exe");
@@ -193,7 +227,11 @@ fn real_main() -> Result<()> {
             mic: opt(&mut args, "--mic").or_else(|| std::env::var("BJ_MIC").ok()),
             file: opt(&mut args, "--file"),
             dry: flag(&mut args, "--dry"),
-            quiet_voice: flag(&mut args, "--no-speak"),
+            // Replies are drawn on the screen; reading them aloud too is opt-in.
+            quiet_voice: {
+                let _ = flag(&mut args, "--no-speak");
+                !flag(&mut args, "--speak")
+            },
             // Just talk by default; --wake requires "Bungee, ..." first (--always is the old spelling of the default).
             always: { let _ = flag(&mut args, "--always"); !flag(&mut args, "--wake") },
             cpu: flag(&mut args, "--cpu"),

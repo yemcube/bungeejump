@@ -13,8 +13,10 @@ and where bungeejump stands. Status as of commit after 9c706f3 (windows-hardenin
 | 6 | YouTube channel, second video, "how many views?" | Works: navigation + spoken answer |
 | 7 | "Open a train search site", "search Bangalore to Mysore" | Planner; works in principle, not measured |
 | 8 | "I can't see that text, make that bigger" | Works: "zoom in" / "make it bigger" reflex |
-| 9 | Webcam: "can you see me? how many fingers?", rock-paper-scissors | Missing: no camera input |
-| 10 | "Make your text bigger" (the assistant's own captions) | Missing |
+| 9 | Webcam: "can you see me? how many fingers?", rock-paper-scissors | New: a webcam photo goes to the planner (`{"do":"camera"}`, or automatically for camera questions); rock-paper-scissors counts down on screen |
+| 10 | "Make your text bigger" (the assistant's own captions) | Missing (size of the new on-screen card is fixed) |
+| 10b | Talks back by drawing text on the screen, not speaking | New: no speech at all; answers, problems and yes/no questions (with clickable buttons) are drawn on a card |
+| 10c | Designing in a canvas app (Figma status bar) | New: the planner writes the design as SVG and pastes it (`paste_svg`), with Place-image import as a fallback |
 | 11 | Region screenshot of a Meet tile, "open it in Photoshop" | Partial: screenshot key only; no framing a region or "open this file in an app" |
 | 12 | ChatGPT app: write an image prompt and run it while doing other work | Partial: typing works; tasks do not run in parallel |
 | 13 | Photoshop: remove background, new canvas, place image, text, fonts, kerning, gradient map, mask | Missing in practice: pro apps expose little to accessibility; needs a screenshot + pointer loop and likely a stronger model than Haiku |

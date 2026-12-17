@@ -144,6 +144,13 @@ pub fn run_command(
 ) -> Result<(Outcome, &'static str)> {
     let mut ex = Executor::new(p, Options { yes: false, verbose: false, ..opts }, confirm);
     ex.t_submit = t_submit;
+    // Rock, paper, scissors with the webcam.
+    if let Some(pl) = &planner {
+        if ex.opts.mode == Mode::Act && is_rock_paper_scissors(intent) {
+            let out = ex.rock_paper_scissors(pl.clone(), target)?;
+            return Ok((out, "ai"));
+        }
+    }
     let mut simple = reflex::parse(intent);
     // "open X": an installed app, else a website, else a near name to offer, else the planner.
     if let Some(reflex::Reflex::Open(name)) = &simple {
@@ -226,7 +233,9 @@ pub fn route_open(p: &mut dyn Platform, name: &str) -> OpenRoute {
         _ => Some(x),
     });
     match pick {
-        Some((s, sc)) if sc >= MAYBE => OpenRoute::Suggest(s.to_string()),
+        // A near name is offered only for a short name that was probably misheard ("jim" ->
+        // Gmail); a longer phrase is a task for the planner, not a misspelt app.
+        Some((s, sc)) if sc >= MAYBE && name.split_whitespace().count() <= 2 => OpenRoute::Suggest(s.to_string()),
         _ => OpenRoute::Unknown,
     }
 }
@@ -300,6 +309,12 @@ pub struct Executor<'a> {
     shot: Option<(bj_platform::Rect, f32)>,
     /// The planner asked to see the screen ({"do":"look"}): attach a screenshot next round.
     want_look: bool,
+    /// Attach a webcam photo next round ({"do":"camera"}, or a question about what the camera sees).
+    want_camera: bool,
+    /// A webcam photo already taken for this request (PNG, base64): rock, paper, scissors.
+    camera_pre: Option<String>,
+    /// The last design pasted with paste_svg, also saved as a file (for importing it instead).
+    last_svg_file: Option<std::path::PathBuf>,
     /// What the user told bungeejump about themselves, and lessons from their corrections.
     pub knowledge: knowledge::Knowledge,
     /// The planner's stages for this request, and the one it is on (1-based).
@@ -346,6 +361,9 @@ impl<'a> Executor<'a> {
             first_action_logged: false,
             shot: None,
             want_look: false,
+            want_camera: false,
+            camera_pre: None,
+            last_svg_file: None,
             knowledge: knowledge::Knowledge::open(),
             plan: vec![],
             at: 0,
@@ -438,6 +456,29 @@ impl<'a> Executor<'a> {
         }
     }
 
+    /// A finished step as the planner reads it in PROGRESS: the step itself, except a pasted design
+    /// (which is long), shown by size with the file it was saved as.
+    fn done_text(&self, s: &Step) -> String {
+        match &s.op {
+            Op::PasteSvg(svg) => {
+                let size = Regex::new(r#"<svg[^>]*?\bwidth="([\d.]+)[^"]*"[^>]*?\bheight="([\d.]+)"#)
+                    .ok()
+                    .and_then(|re| re.captures(svg).map(|c| format!(" of {}x{}", &c[1], &c[2])))
+                    .unwrap_or_default();
+                match &self.last_svg_file {
+                    Some(f) => format!(
+                        "paste_svg (a design{size}). If the screenshot shows nothing new where it should be, the app did not take the paste: \
+                         import the same design from the file {} instead (Figma: key ctrl+shift+k opens Place image; set the dialog's \
+                         File name field to that path and press enter, then click_at the spot to place it).",
+                        f.display()
+                    ),
+                    None => format!("paste_svg (a design{size})"),
+                }
+            }
+            _ => s.raw.clone(),
+        }
+    }
+
     /// A short human description of a step ("click “Send” button").
     pub fn describe_step(&self, s: &Step) -> String {
         match &s.op {
@@ -462,6 +503,8 @@ impl<'a> Executor<'a> {
             Op::ScrollAt { x, y, down, .. } => format!("scroll {} at {x},{y}", if *down { "down" } else { "up" }),
             Op::OpenUrl { url, browser } => format!("open {}{}", url_host(url), browser.as_deref().map(|b| format!(" in {b}")).unwrap_or_default()),
             Op::Look => "look at the screen".into(),
+            Op::Camera => "look through the camera".into(),
+            Op::PasteSvg(svg) => format!("paste a design ({} kB of SVG)", svg.len().div_ceil(1024)),
             Op::CloseWindow => "close the window".into(),
             Op::Place(w) => format!("move the window to the {}", w.replace('-', " ")),
         }
@@ -614,7 +657,7 @@ impl<'a> Executor<'a> {
                 return Ok(Some(format!("{d} (picked from a screenshot) on a screen with instruction-like text")));
             }
             // A canvas page in a browser (Figma, Excalidraw, Miro): pointer steps draw, they do not send.
-            if MESSAGING.contains(&proc.as_str()) && !is_canvas(&fg) {
+            if MESSAGING.contains(&proc.as_str()) && !is_canvas(&fg) && may_send_here(&fg) {
                 return Ok(Some(format!("{d} (picked from a screenshot) in \"{}\", which can send messages", fg.title)));
             }
         }
@@ -674,7 +717,7 @@ impl<'a> Executor<'a> {
                 {
                     return Ok(Some(format!("key {k} in \"{}\"", fg.title)));
                 }
-                if (k == "enter" || k == "ctrl+enter") && MESSAGING.contains(&self.last_text_process.as_str()) {
+                if (k == "enter" || k == "ctrl+enter") && MESSAGING.contains(&self.last_text_process.as_str()) && may_send_here(&fg) {
                     return Ok(Some(format!("press {k} after typing in \"{}\" (may send)", fg.title)));
                 }
             }
@@ -807,7 +850,7 @@ impl<'a> Executor<'a> {
             Op::Press(_) => self.portable(&s.raw).map(|v| v["target"].clone()),
             _ => None,
         };
-        let fg_info = if matches!(s.op, Op::OpenApp { .. } | Op::Wait(_) | Op::OpenUrl { .. } | Op::Look) {
+        let fg_info = if matches!(s.op, Op::OpenApp { .. } | Op::Wait(_) | Op::OpenUrl { .. } | Op::Look | Op::Camera) {
             self.p.foreground_window().unwrap_or_default()
         } else {
             self.guard_focus()?
@@ -934,6 +977,25 @@ impl<'a> Executor<'a> {
             Op::Look => {
                 self.want_look = true;
                 via = "look";
+            }
+            Op::Camera => {
+                self.want_camera = true;
+                via = "camera";
+            }
+            Op::PasteSvg(svg) => {
+                // Also keep it as a file: an app that does not take pasted SVG text imports it.
+                let dir = bj_platform::data_dir().join("designs");
+                let _ = std::fs::create_dir_all(&dir);
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                let file = dir.join(format!("design-{stamp}.svg"));
+                if std::fs::write(&file, svg).is_ok() {
+                    self.last_svg_file = Some(file);
+                }
+                self.p.paste_anywhere(svg)?;
+                // The app turns the SVG into layers after the paste; give it a moment before the next look.
+                std::thread::sleep(Duration::from_millis(500));
+                self.pointer_unchecked = true;
+                via = "paste_svg";
             }
             Op::CloseWindow => {
                 let w = match self.observed.clone() {
@@ -1558,6 +1620,39 @@ impl<'a> Executor<'a> {
         Ok(out)
     }
 
+    /// Count down on the screen, take a webcam photo on "Shoot!", pick a hand, and let the
+    /// planner say what the user played and who won.
+    pub fn rock_paper_scissors(&mut self, planner: Arc<dyn Planner>, start: Option<WindowInfo>) -> Result<Outcome> {
+        use bj_platform::overlay::note;
+        self.trace.ev("game", json!({ "game": "rock paper scissors" }));
+        for w in ["Rock…", "Paper…", "Scissors…"] {
+            note(w, 1500);
+            std::thread::sleep(Duration::from_millis(700));
+            if self.p.kill_requested() {
+                return Ok(Outcome::Killed);
+            }
+        }
+        note("Shoot! Hold it there…", 2500);
+        let photo = match bj_platform::camera::photo(960) {
+            Ok((png, w, h)) => {
+                use base64::Engine;
+                self.trace.ev("camera", json!({ "w": w, "h": h, "bytes": png.len() }));
+                base64::engine::general_purpose::STANDARD.encode(&png)
+            }
+            Err(e) => return Ok(Outcome::Failed(format!("I couldn't use the camera: {e:#}"))),
+        };
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        let mine = ["rock", "paper", "scissors"][(nanos % 3) as usize];
+        self.camera_pre = Some(photo);
+        let intent = format!(
+            "Rock, paper, scissors. I (bungeejump) played {mine}. From the CAMERA photo, what does the user's hand show: rock (a fist), \
+             paper (an open flat hand) or scissors (two fingers out)? Answer in one short line, talking to the user: what they played, \
+             what I played, and who won (rock beats scissors, scissors beats paper, paper beats rock; the same hand is a draw). \
+             If no hand is clear in the photo, say so and ask them to try again."
+        );
+        self.run_intent(planner, &intent, start)
+    }
+
     pub fn run_intent(&mut self, planner: Arc<dyn Planner>, intent: &str, start: Option<WindowInfo>) -> Result<Outcome> {
         self.audit.write(json!({ "ev": "run_start", "intent": intent, "trace": self.trace.path.as_ref().map(|p| p.display().to_string()) }));
         let r = self.run_intent_inner(planner, intent, start);
@@ -1691,9 +1786,33 @@ impl<'a> Executor<'a> {
             if canvas {
                 budget = budget.max(self.opts.max_calls + 4);
             }
+            // The webcam: asked for by the planner, or the request is about what the camera sees.
+            if call == 0 && wants_camera(intent) {
+                self.want_camera = true;
+            }
+            let camera = if let Some(c) = self.camera_pre.take() {
+                self.want_camera = false;
+                Some(c)
+            } else if std::mem::take(&mut self.want_camera) && planner.vision() {
+                self.emit(RunEvent::Status("Looking through the camera…".into()));
+                match bj_platform::camera::photo(960) {
+                    Ok((png, w, h)) => {
+                        use base64::Engine;
+                        self.trace.ev("camera", json!({ "w": w, "h": h, "bytes": png.len() }));
+                        Some(base64::engine::general_purpose::STANDARD.encode(&png))
+                    }
+                    Err(e) => {
+                        self.trace.ev("camera_failed", json!({ "err": format!("{e:#}") }));
+                        progress.push(format!("CAMERA: no photo: {e:#}. Tell the user with {{\"answer\":...}} in plain words."));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let want_shot = planner.vision()
                 && vision != "never"
-                && (vision == "always" || self.id_info.len() < 4 || canvas || self.want_look || (think && vision != "thin"));
+                && (vision == "always" || (self.id_info.len() < 4 && camera.is_none()) || canvas || self.want_look || (think && vision != "thin"));
             self.want_look = false;
             if want_shot {
                 self.pointer_unchecked = false;
@@ -1738,6 +1857,7 @@ impl<'a> Executor<'a> {
                 memory,
                 think,
                 image,
+                camera,
                 facts,
                 lessons,
                 plan: self.plan.clone(),
@@ -1796,7 +1916,7 @@ impl<'a> Executor<'a> {
                                                 None => run_steps.push((call, Value::Null)), // not portable: don't remember
                                             }
                                         }
-                                        progress.push(format!("done: {}", s.raw));
+                                        progress.push(format!("done: {}", self.done_text(&s)));
                                         // The user spoke: stop this program and replan with what they said.
                                         if self.pull_steer() {
                                             final_line = Some(Final::Replan("the user said something while I worked".into()));
@@ -1882,7 +2002,7 @@ impl<'a> Executor<'a> {
                         Ok(()) => {
                             steps_run += 1;
                             run_steps.push((call, port.unwrap_or(Value::Null)));
-                            progress.push(format!("done: {}", st.raw));
+                            progress.push(format!("done: {}", self.done_text(&st)));
                         }
                         Err(e) if format!("{e:#}").contains("KILLED") => return Ok(Outcome::Killed),
                         Err(e) => {
@@ -2314,6 +2434,27 @@ mod safety_tests {
     }
 
     #[test]
+    fn camera_requests() {
+        for yes in ["how many fingers can you see", "How many fingers am I holding up?", "what am I holding", "can you see me",
+            "look at my webcam", "what's in my hand", "let's play rock paper scissors", "what do you see on the camera"] {
+            assert!(wants_camera(yes), "{yes}");
+        }
+        for no in ["open camera app", "draw a camera icon", "take a screenshot", "how many views does this video have", "add a camera to the scene"] {
+            assert!(!wants_camera(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn sending_pages() {
+        let w = |p: &str, t: &str| WindowInfo { process: p.into(), title: t.into(), ..Default::default() };
+        assert!(!may_send_here(&w("chrome.exe", "Untitled – Figma - Google Chrome")));
+        assert!(!may_send_here(&w("chrome.exe", "cricket score - Google Search - Google Chrome")));
+        assert!(may_send_here(&w("chrome.exe", "Inbox (3) - Gmail - Google Chrome")));
+        assert!(may_send_here(&w("msedge.exe", "WhatsApp - Personal - Microsoft Edge")));
+        assert!(may_send_here(&w("slack.exe", "general - Slack")));
+    }
+
+    #[test]
     fn tab_picking() {
         let t = tabs(&["Inbox (3) - Zoho Mail", "(63) HTX Studio - YouTube", "Gmail", "Penpot - Design Freedom for Teams"]);
         let pick = |w: &str| pick_tab(w, &t, 0.6).map(|i| t[i].title.clone());
@@ -2374,4 +2515,43 @@ mod safety_tests {
         assert_eq!(press_target("type hello"), None);
         assert_eq!(norm_label("Save &As..."), "save as");
     }
+}
+
+/// Can pressing Enter or clicking blindly in this window send something to other people?
+/// Browsers only on pages that message or post (a design tool or a search page cannot).
+fn may_send_here(w: &WindowInfo) -> bool {
+    if is_canvas(w) {
+        return false;
+    }
+    let p = w.process.to_lowercase();
+    const BROWSERS: &[&str] = &["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "google chrome", "microsoft edge",
+        "firefox", "brave browser", "opera", "safari", "arc", "vivaldi"];
+    if !BROWSERS.contains(&p.as_str()) {
+        return true;
+    }
+    let t = w.title.to_lowercase();
+    const SENDING: &[&str] = &["mail", "inbox", "outlook", "gmail", "zoho", "whatsapp", "telegram", "slack", "teams", "discord", "messenger",
+        "message", "chat", "linkedin", "twitter", " / x", "x.com", "facebook", "instagram", "reddit", "threads", "signal", "compose",
+        "comment", "reply", "post", "form", "checkout", "cart", "pay", "bank", "jira", "github", "notion", "trello", "asana", "calendar"];
+    SENDING.iter().any(|x| t.contains(x)) || t.is_empty()
+}
+
+/// Is this request about what the webcam sees ("how many fingers am I holding up?")?
+pub fn wants_camera(intent: &str) -> bool {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(web ?cam|camera feed|(the|my|your|front) camera|through the camera|on (the )?camera|in front of (the )?camera|can you see me|do you see me|see my (face|hand|hands|fingers?)|how many fingers|fingers (am i|do i|can you)|what am i (holding|wearing|showing|doing)|what('s| is) in my hand|how do i look|rock,? paper,? scissors?)\b",
+        )
+        .unwrap()
+    })
+    .is_match(intent)
+}
+
+/// "let's play rock paper scissors", "rock paper scissors shoot".
+pub fn is_rock_paper_scissors(intent: &str) -> bool {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\brock[\s,.-]+papers?[\s,.-]+(and\s+)?scissors?\b").unwrap()).is_match(intent)
+        && !intent.to_lowercase().contains("draw")
+        && !intent.to_lowercase().contains("search")
 }

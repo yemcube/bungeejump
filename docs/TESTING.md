@@ -121,12 +121,30 @@ Chatter must be ignored:
 - [ ] "Go to Spotify" with no Spotify tab or app: it opens open.spotify.com instead of saying "no app called".
 - [ ] "Scroll down", "go to the top", "zoom in" / "make it bigger", "copy", "paste", "undo", "take a
       screenshot": instant, no AI.
-- [ ] On YouTube: "how many views does this video have?" It says the answer (and shows it). On a weather page:
+- [ ] On YouTube: "how many views does this video have?" The answer appears as a card at the top of the screen. On a weather page:
       "what's the weather here?"
 - [ ] During a longer task, say "no, the other one" or "make it bigger": the pill shows "Steering: …" and the
       task changes course instead of finishing the old plan first.
 - [ ] Settings > Language: pick "Kannada" (or "Any language"), hold the talk key and give a command in
       Kannada, e.g. "ಹೊಸ ಟ್ಯಾಬ್ ತೆರೆಯಿರಿ" (open a new tab). Switch back to English afterwards.
+
+## 3f. No talking back: text on the screen, camera, designs
+
+- [ ] bungeejump never speaks. Answers, problems and questions appear as a dark card near the top of the
+      screen; a long answer makes the card taller, and it stays up long enough to read.
+- [ ] A risky step ("Should I press Send in …?") or "Did you say …?" shows Yes / No buttons on the card:
+      click one, or say yes / no. The bungeejump window does not pop up for it.
+- [ ] Hold up some fingers and ask "how many fingers can you see?" The camera light blinks for about a second
+      and the answer appears on the card. Also try "what am I holding?" (Windows Settings > Privacy > Camera
+      must allow desktop apps.)
+- [ ] "Let's play rock paper scissors": Rock… Paper… Scissors… Shoot! counts down on screen; show your hand
+      on "Shoot!" and keep it there a moment; the card says what you played, what it played and who won.
+- [ ] Figma: open an iPhone frame and say "add the status bar of an iPhone here". It selects the frame and pastes
+      a complete status bar (9:41, signal, wifi, battery) as editable layers. If Figma does not take the paste,
+      it imports the same design with Place image (Ctrl+Shift+K). Then "make it white" or "add a notch" changes it.
+- [ ] Typing a size into Figma's W/H fields and pressing Enter no longer asks "may send?".
+- [ ] While it waits for an answer ("What should it say?"), saying a new command ("open the camera app") runs
+      that command instead of being taken as the answer.
 
 ## 4. Stopping and safety
 

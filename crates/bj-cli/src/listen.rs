@@ -37,7 +37,7 @@ fn simple(s: &str) -> String {
     t.strip_prefix("bungee ").or_else(|| t.strip_prefix("bungie ")).unwrap_or(&t).to_string()
 }
 
-/// Spoken replies, echoed to the console.
+/// Replies: drawn on the screen and echoed to the console (spoken too only with --speak).
 struct Voice {
     spk: bj_voice::tts::Speaker,
 }
@@ -48,6 +48,7 @@ impl Voice {
     }
     fn say(&self, text: &str) {
         eprintln!("  bungee: {text}");
+        bj_platform::overlay::note(text, bj_platform::overlay::read_ms(text));
         self.spk.say(text);
     }
 }
@@ -219,6 +220,7 @@ fn execute(
     let confirm: bj_exec::ConfirmFn = Box::new(move |reason: &str| {
         let q = format!("Should I {}? Say yes or no.", speakable(reason));
         eprintln!("  bungee: {q}");
+        bj_platform::overlay::note(&q, 12_000);
         spk.say(&q);
         awaiting.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(12);

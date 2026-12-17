@@ -46,6 +46,10 @@ pub enum Op {
     OpenUrl { url: String, browser: Option<String> },
     /// Ask for a screenshot with the next SCREEN (canvas content is not in the accessibility tree).
     Look,
+    /// Take a photo with the user's webcam and attach it to the next SCREEN.
+    Camera,
+    /// Paste an SVG document (design tools turn it into editable shapes and text).
+    PasteSvg(String),
     /// Close the SCREEN's window (the window itself, never another window of the app).
     CloseWindow,
     /// Move and size the SCREEN's window: "left", "right", "top", "bottom" (halves), "top-left",
@@ -171,6 +175,14 @@ fn parse_value(v: &Value, raw: &str) -> Result<Line> {
         },
         "open_url" | "go_to" | "navigate" => Op::OpenUrl { url: need("url")?, browser: s("browser").filter(|b| !b.is_empty()) },
         "look" | "screenshot" => Op::Look,
+        "camera" | "webcam" | "photo" => Op::Camera,
+        "paste_svg" | "svg" | "draw_svg" => {
+            let svg = need("svg").or_else(|_| need("text"))?;
+            if !svg.trim_start().starts_with("<svg") && !svg.trim_start().starts_with("<?xml") {
+                bail!("paste_svg: \"svg\" must be an <svg> document");
+            }
+            Op::PasteSvg(svg)
+        }
         "close_window" | "close" => Op::CloseWindow,
         "place" | "move_window" | "snap" => Op::Place(need("where").or_else(|_| need("to"))?.to_lowercase()),
         "wait" => Op::Wait(o.get("ms").and_then(|x| x.as_u64()).unwrap_or(300).min(5000)),
@@ -268,6 +280,9 @@ mod tests {
         let Line::Step(s) = &p(r#"{"do":"open_url","url":"https://mail.google.com","browser":"chrome"}"#)[0] else { panic!() };
         assert!(matches!(&s.op, Op::OpenUrl { browser: Some(b), .. } if b == "chrome"));
         assert!(matches!(&p(r#"{"do":"look"}"#)[0], Line::Step(Step { op: Op::Look, .. })));
+        assert!(matches!(&p(r#"{"do":"camera"}"#)[0], Line::Step(Step { op: Op::Camera, .. })));
+        assert!(matches!(&p(r#"{"do":"paste_svg","svg":"<svg width=\"10\"/>"}"#)[0], Line::Step(Step { op: Op::PasteSvg(x), .. }) if x.starts_with("<svg")));
+        assert!(parse_line(r#"{"do":"paste_svg","svg":"a rectangle"}"#)[0].is_err());
         assert!(parse_line(r#"{"do":"click_at","x":5}"#)[0].is_err(), "click_at without y is an error");
         assert!(matches!(&p(r#"{"plan":["Open YouTube","Find the channel","Subscribe"]}"#)[0], Line::Plan(v) if v.len() == 3));
         assert!(matches!(&p(r#"{"at":2}"#)[0], Line::At(2)));
