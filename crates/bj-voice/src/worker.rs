@@ -74,6 +74,7 @@ fn to_args(o: &ListenOptions) -> Vec<String> {
     kv("vocabulary", o.vocabulary.clone());
     kv("verify_below", o.verify_below.to_string());
     kv("live_captions", b(o.live_captions).into());
+    kv("language", o.language.clone());
     a
 }
 
@@ -98,6 +99,7 @@ fn from_args(args: &[String]) -> Result<ListenOptions> {
             "vocabulary" => o.vocabulary = v.to_string(),
             "verify_below" => o.verify_below = f(v)?,
             "live_captions" => o.live_captions = v == "1",
+            "language" => o.language = v.to_string(),
             _ => {}
         }
     }

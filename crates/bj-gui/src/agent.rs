@@ -172,6 +172,8 @@ pub struct Shared {
     pub ptt: Mutex<Option<Arc<AtomicBool>>>,
     /// Requests with a lower id were queued before the last pause: they are dropped, not run.
     pub cancel_below: AtomicU64,
+    /// What the user said while a task runs, for the planner ("no, the other one").
+    pub steer: Mutex<Vec<String>>,
 }
 
 impl Shared {
@@ -378,6 +380,7 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                     continue;
                 }
                 diary::write("run", json!({ "id": job.id, "intent": job.intent, "verify_first": job.verify.is_some() }));
+                shared.steer.lock().unwrap().clear();
                 let planner: Option<Arc<dyn Planner>> = shared.planner.lock().unwrap().clone();
                 shared.busy.store(true, Ordering::SeqCst);
                 shared.send(Event::Started { id: job.id });
@@ -406,6 +409,10 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                     background: cfg.background,
                     show_targets: cfg.show_targets,
                     on_step: Some(Arc::new(move |t: String| sh.send(Event::Step { id, text: t }))),
+                    steer: Some({
+                        let sh = shared.clone();
+                        Arc::new(move || std::mem::take(&mut *sh.steer.lock().unwrap()))
+                    }),
                     on_event: Some({
                         let sh = shared.clone();
                         Arc::new(move |e: bj_exec::RunEvent| match e {
@@ -546,6 +553,7 @@ pub struct VoiceConfig {
     pub silence_ms: u32,
     pub wake: WakeMode,
     pub live_captions: bool,
+    pub language: String,
 }
 
 /// Start the voice thread. Set `stop` to end it (to restart with new settings).
@@ -560,6 +568,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
             lo.mode = cfg.wake;
             lo.verify_below = 0.75;
             lo.live_captions = cfg.live_captions && bj_voice::GPU_BUILD;
+            lo.language = cfg.language.clone();
             let mut follow_until: Option<Instant> = None;
             // Set after the microphone went away: keep trying to get it back.
             let mut reconnecting = false;
@@ -768,6 +777,14 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 };
                 follow_until = None;
                 shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
+                if shared.busy.load(Ordering::SeqCst) && task_running() && is_steer(&cmd) {
+                    // A correction for the task in progress ("no, the other one", "up, up", "bigger"):
+                    // the planner reads it at its next step instead of it waiting in the queue.
+                    diary::write("steer", json!({ "text": cmd }));
+                    shared.steer.lock().unwrap().push(cmd.clone());
+                    shared.send(Event::Info(format!("Steering: “{cmd}”")));
+                    continue;
+                }
                 if shared.busy.load(Ordering::SeqCst) {
                     // Said on purpose (key held, or a clear command): do it next. Chatter heard in
                     // hands-free mode while a task runs is dropped.
@@ -793,6 +810,25 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
             }
         })
         .expect("spawn voice");
+}
+
+/// Does this, said while a task runs, correct that task rather than start a new one?
+/// "no, the other one", "not that", "up up", "bigger", "make it heavier", "actually use blue".
+pub fn is_steer(cmd: &str) -> bool {
+    let c = cmd.trim().to_lowercase();
+    let first = c.split_whitespace().next().unwrap_or("");
+    const START: &[&str] = &["no", "nope", "not", "wait", "actually", "instead", "also", "more", "less", "bigger", "smaller",
+        "larger", "heavier", "lighter", "darker", "brighter", "up", "down", "left", "right", "that's", "thats", "this", "it's",
+        "its", "too", "again", "faster", "slower", "keep", "don't", "dont", "higher", "lower", "other", "the", "try", "wrong",
+        "almost", "nearly", "further", "back", "forward", "previous", "next", "continue", "go on", "and", "then", "but"];
+    let starts = START.contains(&first);
+    // "make it bigger", "change the font", "use a heavier font": edits of what is being made.
+    let edit = ["make it ", "make that ", "make this ", "change it", "change the ", "change that", "use ", "try ", "put it ", "move it "]
+        .iter().any(|p| c.starts_with(p));
+    // A new standalone task ("open spotify", "go to gmail") is queued, not steered.
+    let new_task = ["open ", "launch ", "start ", "close ", "quit ", "play ", "search ", "go to ", "switch to ", "send ", "email ", "write ", "compose "]
+        .iter().any(|p| c.starts_with(p));
+    (starts || edit) && !new_task && c.split_whitespace().count() <= 20
 }
 
 pub fn beep() {
@@ -961,5 +997,15 @@ mod tests {
     fn an_answer_goes_back_with_its_question() {
         let f = FollowUp { intent: "draft an email".into(), question: "What should it say?".into(), until: Instant::now() };
         assert_eq!(f.with_answer(" tell amma I'll be late "), "draft an email\nYou asked: “What should it say?” The user answered: “tell amma I'll be late”");
+    }
+
+    #[test]
+    fn corrections_steer_new_tasks_queue() {
+        for c in ["no the other one", "up up up", "make it bigger", "not that font", "actually use a heavier font", "change the color", "that's wrong", "bigger"] {
+            assert!(is_steer(c), "{c}");
+        }
+        for c in ["open spotify", "go to gmail", "play arijit singh on youtube", "search for cats", "close it"] {
+            assert!(!is_steer(c), "{c}");
+        }
     }
 }

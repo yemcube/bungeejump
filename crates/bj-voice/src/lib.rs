@@ -148,6 +148,14 @@ pub fn looks_like_command(text: &str) -> Option<String> {
         return Some(h);
     }
     let first = w[0];
+    // A question about the screen ("How many views does it have?", "What's the weather?").
+    // Whisper ends questions with "?"; chatter questions are rarer than chatter statements.
+    const QUESTION: &[&str] = &["how", "what", "what's", "whats", "which", "who", "who's", "when", "where", "is", "are", "does", "do", "did", "was", "were"];
+    // Only questions that point at the screen: "What time is the meeting?" is chatter.
+    const SCREEN: &[&str] = &["this", "that", "it", "here", "screen", "page", "tab", "video", "window", "views", "these", "those", "shown", "showing", "visible", "says", "say"];
+    if QUESTION.contains(&first) && text.trim_end().ends_with('?') && (3..=20).contains(&w.len()) && w.iter().any(|x| SCREEN.contains(x)) {
+        return Some(w.join(" "));
+    }
     if !VERBS.contains(&first) {
         return None;
     }
@@ -282,6 +290,7 @@ pub struct Transcriber {
     pub prompt: String,
     pub gpu: bool,
     multilingual: bool,
+    language: String,
 }
 
 /// Fails when the system cannot commit enough memory to load `model` (model size + ~1.2 GB of buffers).
@@ -338,7 +347,13 @@ impl Transcriber {
         let state = ctx.create_state().map_err(|e| anyhow!("Whisper state: {e}"))?;
         let threads = if gpu { 4 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8) as i32 };
         let name = model.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        Ok(Transcriber { ctx, state, threads, prompt: DEFAULT_PROMPT.into(), gpu, multilingual: !name.contains(".en") })
+        Ok(Transcriber { ctx, state, threads, prompt: DEFAULT_PROMPT.into(), gpu, multilingual: !name.contains(".en"), language: "en".into() })
+    }
+
+    /// "en" (default), "auto" or a Whisper language code. English-only models stay English.
+    pub fn set_language(&mut self, lang: &str) {
+        let l = lang.trim().to_lowercase();
+        self.language = if self.multilingual && !l.is_empty() { l } else { "en".into() };
     }
 
     /// Transcribe 16 kHz mono f32 audio. `beam`: slower, more careful decode (used to double-check).
@@ -349,7 +364,7 @@ impl Transcriber {
             FullParams::new(SamplingStrategy::Greedy { best_of: 1 })
         };
         params.set_n_threads(self.threads);
-        params.set_language(Some("en"));
+        params.set_language(Some(self.language.as_str()));
         params.set_translate(false);
         params.set_no_context(true);
         params.set_single_segment(true);
@@ -894,11 +909,13 @@ pub struct ListenOptions {
     pub verify_below: f32,
     /// Interim decodes while you speak (live captions); GPU only by default.
     pub live_captions: bool,
+    /// Spoken language: "en", "auto" (any language Whisper knows), or a code such as "hi", "kn".
+    pub language: String,
 }
 
 impl ListenOptions {
     pub fn new(model: PathBuf) -> ListenOptions {
-        ListenOptions { model, vad_model: None, mic: None, gpu: GPU_BUILD && std::env::var_os("BJ_VOICE_CPU").is_none(), vad: VadConfig::default(), mode: WakeMode::WakeWord, vocabulary: String::new(), verify_below: 0.80, live_captions: GPU_BUILD }
+        ListenOptions { model, vad_model: None, mic: None, gpu: GPU_BUILD && std::env::var_os("BJ_VOICE_CPU").is_none(), vad: VadConfig::default(), mode: WakeMode::WakeWord, vocabulary: String::new(), verify_below: 0.80, live_captions: GPU_BUILD, language: "en".into() }
     }
 }
 
@@ -977,6 +994,7 @@ impl Listener {
     /// `mute` drops microphone input while set (share it with the speaker so we do not hear ourselves).
     pub fn start(opts: ListenOptions, mute: Arc<AtomicBool>) -> Result<Listener> {
         let mut tr = Transcriber::load(&opts.model, opts.gpu)?;
+        tr.set_language(&opts.language);
         if !opts.vocabulary.trim().is_empty() {
             tr.prompt = format!("{} {}", DEFAULT_PROMPT, opts.vocabulary.trim());
         }
@@ -1225,6 +1243,8 @@ mod tests {
         assert_eq!(c("In Calculator, compute 125 times 8."), Heard::Command("in calculator compute 125 times 8".into()));
         assert!(matches!(c("I went to the market yesterday and it was crowded."), Heard::Other(_)));
         assert!(matches!(c("What time is the meeting?"), Heard::Other(_)));
+        assert_eq!(c("How many views does this video have?"), Heard::Command("how many views does this video have".into()));
+        assert_eq!(c("What's the weather right now here?"), Heard::Command("what's the weather right now here".into()));
         assert!(matches!(c("In my opinion that movie was great."), Heard::Other(_)));
         assert!(matches!(c("Open Spotify"), Heard::Command(_)));
         assert!(matches!(classify("Open Spotify", WakeMode::WakeWord), Heard::Other(_)));

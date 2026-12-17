@@ -46,6 +46,9 @@ const DEMO_STEP: f32 = 3.2;
 /// Visualiser history: samples per second and length.
 const LEVEL_HZ: f32 = 30.0;
 
+/// Languages offered for speech: Whisper code, name.
+const LANGS: &[(&str, &str)] = &[("en", "English"), ("auto", "Any language"), ("hi", "Hindi"), ("kn", "Kannada"), ("ta", "Tamil"), ("te", "Telugu"), ("ml", "Malayalam"), ("mr", "Marathi"), ("bn", "Bengali")];
+
 #[derive(Clone, PartialEq)]
 struct Settings {
     mic: Option<String>,
@@ -56,6 +59,8 @@ struct Settings {
     verify: u8,
     fast_model: bool,
     live_captions: bool,
+    /// Spoken language for the speech model: "en", "auto", "hi", "kn", "ta", "te".
+    lang: String,
     takeover: bool,
     /// 0 act, 1 guide, 2 dry run.
     mode: u8,
@@ -91,6 +96,7 @@ impl Default for Settings {
             verify: 0,
             fast_model: false,
             live_captions: true,
+            lang: "en".into(),
             takeover: true,
             mode: 0,
             background: false,
@@ -125,6 +131,7 @@ impl Settings {
             verify: n("verify", d.verify as u64).min(2) as u8,
             fast_model: b("fast_model", d.fast_model),
             live_captions: b("live_captions", d.live_captions),
+            lang: v["lang"].as_str().filter(|l| LANGS.iter().any(|(c, _)| c == l)).unwrap_or("en").to_string(),
             takeover: b("takeover", d.takeover),
             mode: n("mode", d.mode as u64).min(2) as u8,
             background: b("background", d.background),
@@ -148,7 +155,7 @@ impl Settings {
     fn to_json(&self) -> String {
         serde_json::json!({
             "mic": self.mic, "speak": self.speak, "silence_ms": self.silence_ms, "wake": self.wake, "verify": self.verify,
-            "fast_model": self.fast_model, "live_captions": self.live_captions, "takeover": self.takeover, "mode": self.mode,
+            "fast_model": self.fast_model, "live_captions": self.live_captions, "lang": self.lang, "takeover": self.takeover, "mode": self.mode,
             "background": self.background, "show_targets": self.show_targets, "compact": self.compact,
             "talk_key": self.talk_key, "key_only": self.key_only, "aura": self.aura, "diary": self.diary,
             "x": self.pos.map(|p| p.0), "y": self.pos.map(|p| p.1),
@@ -184,8 +191,8 @@ impl Settings {
         })
     }
     /// Settings that need the voice thread restarted.
-    fn voice_key(&self) -> (Option<String>, u32, bool, bool, bool) {
-        (self.mic.clone(), self.silence_ms, self.wake, self.fast_model, self.live_captions)
+    fn voice_key(&self) -> (Option<String>, u32, bool, bool, bool, String) {
+        (self.mic.clone(), self.silence_ms, self.wake, self.fast_model, self.live_captions, self.lang.clone())
     }
 }
 
@@ -448,6 +455,7 @@ impl App {
             note_for: Mutex::new(None),
             ptt: Mutex::new(None),
             cancel_below: Default::default(),
+            steer: Default::default(),
         });
         match settings.listen {
             0 => shared.set_paused(true),
@@ -551,6 +559,7 @@ impl App {
             silence_ms: self.settings.silence_ms,
             wake: if self.settings.wake { bj_voice::WakeMode::WakeWord } else { bj_voice::WakeMode::Always },
             live_captions: self.settings.live_captions,
+            language: self.settings.lang.clone(),
         };
         agent::spawn_voice(self.shared.clone(), self.jobs.clone(), cfg, self.meter.clone(), self.voice_stop.clone());
     }
@@ -2014,6 +2023,15 @@ impl App {
                 ui::divider(ui, &t);
                 ui::row(ui, "Live captions", "Show your words while you speak (GPU)", &t, |ui| {
                     ui::toggle(ui, &mut s.live_captions, &t);
+                });
+                ui::divider(ui, &t);
+                ui::row(ui, "Language", "What you speak in. “Any” takes commands in Hindi, Kannada, Tamil… (hold the talk key or say “Bungee”)", &t, |ui| {
+                    let now = LANGS.iter().find(|(c, _)| *c == s.lang).map_or("English", |(_, n)| *n);
+                    egui::ComboBox::from_id_salt("lang").selected_text(now).show_ui(ui, |ui| {
+                        for (c, n) in LANGS {
+                            ui.selectable_value(&mut s.lang, c.to_string(), *n);
+                        }
+                    });
                 });
                 ui::divider(ui, &t);
                 ui::row(ui, "End of sentence", "The pause that ends a command; shorter is faster", &t, |ui| {

@@ -72,6 +72,8 @@ pub enum Final {
     Replan(String),
     Ask(String),
     Fail(String),
+    /// The intent was a question; this is the short answer to say to the user.
+    Answer(String),
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +124,7 @@ fn parse_value(v: &Value, raw: &str) -> Result<Line> {
             return Ok(Line::Remember(r.trim().to_string()));
         }
     }
-    for (k, f) in [("replan", Final::Replan as fn(String) -> Final), ("ask", Final::Ask), ("fail", Final::Fail)] {
+    for (k, f) in [("replan", Final::Replan as fn(String) -> Final), ("ask", Final::Ask), ("fail", Final::Fail), ("answer", Final::Answer)] {
         if let Some(x) = o.get(k) {
             let s = x.as_str().map(String::from).unwrap_or_else(|| x.to_string());
             return Ok(Line::Final(f(s)));

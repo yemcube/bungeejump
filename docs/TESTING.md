@@ -111,6 +111,23 @@ Chatter must be ignored:
 - [ ] After a mistake say "that's wrong", then what went wrong: next time a similar request uses that lesson
       (Settings shows "Lessons from your corrections: 1").
 
+## 3e. Browsing by voice, questions, corrections, languages
+
+- [ ] YouTube: search, open a video, say "go back": you land on the search results (one page back), not the
+      YouTube home page. "Go back twice", "go forward", "refresh" work too, instantly.
+- [ ] With Gmail, Zoho Mail and YouTube open as tabs: "go to the Zoho tab", "go to Zoho Mail in Chrome",
+      "go to the tab which says Zoho" switch to it (even if it hears "joho"). Unsure: it asks which tab.
+      "Go to the second tab", "next tab", "reopen closed tab" also work.
+- [ ] "Go to Spotify" with no Spotify tab or app: it opens open.spotify.com instead of saying "no app called".
+- [ ] "Scroll down", "go to the top", "zoom in" / "make it bigger", "copy", "paste", "undo", "take a
+      screenshot": instant, no AI.
+- [ ] On YouTube: "how many views does this video have?" It says the answer (and shows it). On a weather page:
+      "what's the weather here?"
+- [ ] During a longer task, say "no, the other one" or "make it bigger": the pill shows "Steering: …" and the
+      task changes course instead of finishing the old plan first.
+- [ ] Settings > Language: pick "Kannada" (or "Any language"), hold the talk key and give a command in
+      Kannada, e.g. "ಹೊಸ ಟ್ಯಾಬ್ ತೆರೆಯಿರಿ" (open a new tab). Switch back to English afterwards.
+
 ## 4. Stopping and safety
 
 - [ ] During a long task press **Esc**: it stops within a moment; the pill says why.

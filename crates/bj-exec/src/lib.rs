@@ -37,6 +37,8 @@ pub enum Mode {
 
 /// Called with a short description of each step as it starts ("click “Send”").
 pub type StepFn = Arc<dyn Fn(String) + Send + Sync>;
+/// Takes what the user said while the task runs ("no, the other one", "up up"), oldest first.
+pub type SteerFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// What a run is doing, for the window: phases, the planner's stage plan, what it learned.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,12 +71,13 @@ pub struct Options {
     pub show_targets: bool,
     pub on_step: Option<StepFn>,
     pub on_event: Option<EventFn>,
+    pub steer: Option<SteerFn>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         let max_calls = std::env::var("BJ_MAX_CALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
-        Self { yes: false, max_calls, max_time: Duration::from_secs(60), verbose: true, mode: Mode::Act, background: false, show_targets: false, on_step: None, on_event: None }
+        Self { yes: false, max_calls, max_time: Duration::from_secs(60), verbose: true, mode: Mode::Act, background: false, show_targets: false, on_step: None, on_event: None, steer: None }
     }
 }
 
@@ -256,6 +259,8 @@ impl Audit {
 }
 
 pub struct Executor<'a> {
+    /// Corrections the user spoke during this run, not yet shown to the planner.
+    steer_notes: Vec<String>,
     pub p: &'a mut dyn Platform,
     pub digest: Option<Digest>,
     pub trace: Trace,
@@ -329,6 +334,7 @@ impl<'a> Executor<'a> {
             id_info: vec![],
             memory: memory::Memory::open(),
             confirmed_any: false,
+            steer_notes: vec![],
             last_press: None,
             audit: Audit::open(),
             tainted: false,
@@ -1238,6 +1244,14 @@ impl<'a> Executor<'a> {
 
     /// Route R1: run a reflex intent with no model call. `t_submit` is when the intent was submitted
     /// (process start for the CLI), for time-to-first-action.
+    /// Move what the user said during the run into `steer_notes`; true if there is any.
+    fn pull_steer(&mut self) -> bool {
+        if let Some(f) = &self.opts.steer {
+            self.steer_notes.extend(f());
+        }
+        !self.steer_notes.is_empty()
+    }
+
     /// Every tab of the open browser windows (of one browser when named), read from each window's
     /// tab strip. A window whose tabs cannot be read still counts as its front tab.
     pub fn browser_tabs(&mut self, browser: Option<&str>) -> Result<Vec<TabInfo>> {
@@ -1651,6 +1665,19 @@ impl<'a> Executor<'a> {
             if started.elapsed() > self.opts.max_time {
                 return Ok(Outcome::Failed("time budget exhausted".into()));
             }
+            // What the user said while we worked steers this round (Skydive-style "no, up, up").
+            self.pull_steer();
+            if !self.steer_notes.is_empty() {
+                let said = std::mem::take(&mut self.steer_notes).join(" / ");
+                self.trace.ev("steer", json!({ "said": said }));
+                self.emit(RunEvent::Status(format!("Got it: “{said}”")));
+                progress.push(format!(
+                    "THE USER JUST SAID, while you were working: “{said}”. It corrects or adds to the INTENT and overrides your plan: \
+                     look at the SCREEN and do what they mean now (undo with ctrl+z if they reject what you did)."
+                ));
+                think = true;
+                budget = budget.max(call + 3);
+            }
             // The window to observe: the foreground one, unless it is a terminal or the agent's own host.
             let (win, screen) = self.observe_for_planner(&target, &mut progress)?;
             let memory = self.memory.hints(&win.process, intent);
@@ -1770,6 +1797,12 @@ impl<'a> Executor<'a> {
                                             }
                                         }
                                         progress.push(format!("done: {}", s.raw));
+                                        // The user spoke: stop this program and replan with what they said.
+                                        if self.pull_steer() {
+                                            final_line = Some(Final::Replan("the user said something while I worked".into()));
+                                            final_raw = "{\"replan\":\"user spoke\"}".into();
+                                            break;
+                                        }
                                         // Ablation: one action per model call (no streamed programs).
                                         if one_step {
                                             final_line = Some(Final::Replan("one action per call (ablation)".into()));
@@ -1866,6 +1899,10 @@ impl<'a> Executor<'a> {
                 // Guide / dry run: one plan, shown, nothing changed on screen to replan from.
                 self.trace.ev("done", json!({ "calls": call + 1, "mode": format!("{:?}", self.opts.mode) }));
                 return Ok(match final_line {
+                    Some(Final::Answer(a)) => {
+                        self.emit(RunEvent::Say(a));
+                        Outcome::Done
+                    }
                     Some(Final::Ask(q)) => Outcome::Asked(q),
                     Some(Final::Fail(r)) => Outcome::Failed(r),
                     _ => Outcome::Done,
@@ -1929,6 +1966,14 @@ impl<'a> Executor<'a> {
                 Some(Final::Replan(note)) => {
                     noop_rounds = 0;
                     progress.push(format!("planner expected next: {note}"));
+                }
+                Some(Final::Answer(a)) => {
+                    // Spoken and shown; never saved as a program (the answer changes).
+                    self.trace.ev("answer", json!({ "text": a }));
+                    self.say(&format!("[answer] {a}"));
+                    self.emit(RunEvent::Say(a));
+                    self.trace.ev("done", json!({ "calls": call + 1, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0 }));
+                    return Ok(Outcome::Done);
                 }
                 Some(Final::Ask(q)) => return Ok(Outcome::Asked(q)),
                 Some(Final::Fail(r)) => return Ok(Outcome::Failed(r)),
@@ -2094,7 +2139,9 @@ fn page_title(title: &str) -> String {
     static MORE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let more = MORE.get_or_init(|| Regex::new(r" and \d+ more pages?( - [^-]{1,40})?$").unwrap());
     let t = more.replace(t, "");
-    let t = t.strip_suffix(" - personal").or_else(|| t.strip_suffix(" - work")).unwrap_or(&t);
+    static PROF: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let prof = PROF.get_or_init(|| Regex::new(r" - (?:personal|work|profile \d+)$").unwrap());
+    let t = prof.replace(&t, "");
     // Tab counts like "(63) YouTube".
     t.trim_start_matches(|c: char| c == '(' || c.is_ascii_digit() || c == ')' || c == ' ').trim().to_string()
 }
@@ -2262,6 +2309,7 @@ mod safety_tests {
     fn edge_titles() {
         assert_eq!(page_title("YouTube and 11 more pages - Personal - Microsoft\u{200b} Edge"), "youtube");
         assert_eq!(page_title("(63) HTX Studio - YouTube - Google Chrome"), "htx studio - youtube");
+        assert_eq!(page_title("Example Domain - Profile 1 - Microsoft Edge"), "example domain");
         assert!(on_site("YouTube and 2 more pages - Personal - Microsoft Edge", "https://www.youtube.com/results?search_query=x"));
     }
 
