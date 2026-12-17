@@ -318,6 +318,8 @@ pub enum Btn {
 pub fn button_at(ui: &mut egui::Ui, rect: Rect, text: &str, style: Btn, t: &Theme, k: &str, appear: f32) -> Response {
     let id = egui::Id::unique(("btn", k));
     let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    // Named for screen readers and UI Automation.
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
     let (h, p) = hover_press(ui.ctx(), id, &resp);
     let s = (0.85 + 0.15 * appear) * (1.0 - 0.03 * p);
     let r = Rect::from_center_size(rect.center() + Vec2::new(0.0, -1.0 * h + 1.0 * p), rect.size() * s);

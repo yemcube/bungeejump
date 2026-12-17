@@ -522,9 +522,11 @@ impl App {
         let dir = if step > self.onboard_step { 1.0 } else { -1.0 };
         self.onboard_shown = Instant::now();
         self.onboard_step = step.min(STEPS - 1);
-        // Replay the step's entrance (see the choreography in `onboarding`).
+        // Replay the step's entrance (see the choreography in `onboarding`). Read the time first:
+        // egui's context lock is not re-entrant, so `ctx.input` inside `data_mut` would hang.
+        let now = ctx.input(|i| i.time);
         ctx.data_mut(|d| {
-            d.insert_temp(kid("ob-t0"), ctx.input(|i| i.time));
+            d.insert_temp(kid("ob-t0"), now);
             d.insert_temp(kid("ob-dir"), dir);
             d.insert_temp(kid("ob-went"), true);
         });
