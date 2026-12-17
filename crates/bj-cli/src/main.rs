@@ -130,6 +130,8 @@ fn real_main() -> Result<()> {
     let as_intent = opt(&mut args, "--intent");
     let title = opt(&mut args, "--title");
     let delay = opt(&mut args, "--delay").and_then(|d| d.parse::<u64>().ok());
+    // Tests: treat the request as spoken, with these words marked unsure ("" for none).
+    let spoken = opt(&mut args, "--spoken");
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         eprintln!("{USAGE}");
         return Ok(());
@@ -298,6 +300,9 @@ fn real_main() -> Result<()> {
         }
         _ if as_app => {
             let intent = args.join(" ");
+            if let Some(w) = &spoken {
+                bj_exec::mark_spoken(&intent, &w.split_whitespace().map(String::from).collect::<Vec<_>>());
+            }
             watchdog(opts.max_time);
             let start = match title.as_deref() {
                 Some(t) => Some(pick_window(p.as_mut(), Some(t))?),

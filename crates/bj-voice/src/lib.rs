@@ -370,6 +370,55 @@ pub struct Recog {
     /// Lowest token probability: one badly-heard word shows up here.
     pub min_p: f32,
     pub no_speech: f32,
+    /// Words Whisper was unsure of (lowest token probability under [`UNSURE_P`]), surest last:
+    /// the planner reads them as possibly misheard.
+    pub unsure: Vec<String>,
+}
+
+/// A word whose least likely token is below this is reported as unsure.
+pub const UNSURE_P: f32 = 0.5;
+
+/// Words of `text` whose weakest token (from `toks`: start offset, probability) is below
+/// [`UNSURE_P`], weakest first, at most 4; words before byte `skip_to` (the wake word) are left out.
+fn unsure_words(text: &str, toks: &[(usize, f32)], skip_to: usize) -> Vec<String> {
+    let mut words: Vec<(usize, usize, f32)> = Vec::new();
+    let mut start = None;
+    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        match (c.is_whitespace(), start) {
+            (false, None) => start = Some(i),
+            (true, Some(a)) => {
+                words.push((a, i, 1.0));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    for &(o, p) in toks {
+        // A token's piece usually starts with the space before its word.
+        if let Some(w) = words.iter_mut().find(|w| w.1 > o) {
+            w.2 = w.2.min(p);
+        }
+    }
+    let mut out: Vec<(f32, String)> = words
+        .iter()
+        .filter(|w| w.0 >= skip_to && w.2 < UNSURE_P)
+        .map(|w| (w.2, text[w.0..w.1].trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()))
+        .filter(|(_, w)| !w.is_empty())
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut v: Vec<String> = Vec::new();
+    for (_, w) in out {
+        if !v.contains(&w) && v.len() < 4 {
+            v.push(w);
+        }
+    }
+    v
+}
+
+/// Words in `best` that the other reading `other` does not have (the two decodes disagree there).
+fn differing_words(best: &str, other: &str) -> Vec<String> {
+    let o: Vec<String> = canonical(other).split(' ').map(String::from).collect();
+    canonical(best).split(' ').filter(|w| !w.is_empty() && *w != "bungee" && !o.iter().any(|x| x == w)).map(String::from).take(4).collect()
 }
 
 pub struct Transcriber {
@@ -519,7 +568,8 @@ impl Transcriber {
         let n = ps.len();
         let conf = if n == 0 { 0.0 } else { ps.iter().sum::<f32>() / n as f32 };
         let min_p = ps.iter().copied().fold(1.0f32, f32::min);
-        Ok(Recog { text: collapse_repeats(text.trim()), conf, min_p: if n == 0 { 0.0 } else { min_p }, no_speech: nsp })
+        let unsure = unsure_words(&text, &toks, skip_to);
+        Ok(Recog { text: collapse_repeats(text.trim()), conf, min_p: if n == 0 { 0.0 } else { min_p }, no_speech: nsp, unsure })
     }
 }
 
@@ -983,6 +1033,8 @@ pub struct Transcript {
     pub latency: Duration,
     pub whisper: Duration,
     pub audio_ms: u32,
+    /// Words the recognizer was unsure of (see [`Recog::unsure`]).
+    pub unsure: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1033,6 +1085,12 @@ pub fn recognize(tr: &mut Transcriber, audio: &[f32], verify_below: f32) -> Resu
     let (best, other) = if b.conf > r.conf { (b, r) } else { (r, b) };
     if is_noise(&best.text) {
         return Ok(None);
+    }
+    let mut best = best;
+    for w in differing_words(&best.text, &other.text) {
+        if !best.unsure.contains(&w) && best.unsure.len() < 4 {
+            best.unsure.push(w);
+        }
     }
     let alt = (!is_noise(&other.text)).then_some(other.text);
     if best.conf >= 0.9 && best.min_p >= 0.4 {
@@ -1234,6 +1292,7 @@ impl Listener {
                     latency: u.ended.elapsed(),
                     whisper: t0.elapsed(),
                     audio_ms: (u.audio.len() * 1000 / RATE) as u32,
+                    unsure: r.unsure,
                 });
             }
         });
@@ -1276,6 +1335,20 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsure_words_from_token_probabilities() {
+        // " Open" " Fast" " Pro" "file" ".": "fast" is the weak word; "profile" is two pieces.
+        let text = " Open Fast Profile.";
+        let toks = [(0, 0.97), (5, 0.31), (10, 0.9), (14, 0.45), (18, 0.99)];
+        assert_eq!(unsure_words(text, &toks, 0), vec!["fast".to_string(), "profile".to_string()]);
+        // The wake word is left out.
+        let text = " Bungee, open fast profile";
+        let toks = [(0, 0.1), (8, 0.9), (13, 0.3), (18, 0.9)];
+        assert_eq!(unsure_words(text, &toks, wake_span(text)), vec!["fast".to_string()]);
+        assert!(unsure_words(" Open Spotify", &[(0, 0.9), (5, 0.95)], 0).is_empty());
+        assert_eq!(differing_words("Open fast profile.", "Open first profile"), vec!["fast".to_string()]);
+        assert!(differing_words("Bungee, open Figma", "Bungie open figma").is_empty());
+    }
     #[test]
     fn wake_word() {
         assert_eq!(parse_wake("Bungee, open Spotify."), Heard::Command("open spotify".into()));

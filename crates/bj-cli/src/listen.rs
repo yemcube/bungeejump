@@ -277,7 +277,7 @@ fn run_file(p: &mut dyn Platform, model: &std::path::Path, file: &str, dry: bool
                         Heard::Command(c) => bj_voice::fix_heard(&c, &front),
                         h => format!("{h:?}"),
                     };
-                    println!("{f}\t{}\t{heard}\t{ms:.0}\t{:.2}\t{}", r.text, r.conf, matches!(check, bj_voice::Check::Unsure { .. }));
+                    println!("{f}\t{}\t{heard}\t{ms:.0}\t{:.2}\t{}\t{}", r.text, r.conf, matches!(check, bj_voice::Check::Unsure { .. }), r.unsure.join(" "));
                 }
             }
         }
@@ -292,7 +292,7 @@ fn run_file(p: &mut dyn Platform, model: &std::path::Path, file: &str, dry: bool
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     let text = r.text.clone();
     let heard = bj_voice::classify(&text, mode);
-    println!("text: {text:?}\nheard: {heard:?}\nconfidence: {:.2} (lowest word {:.2}), check: {check:?}\nwhisper: {ms:.0} ms for {:.1} s audio (model load {load_ms:.0} ms, {}, no-speech p {:.2})", r.conf, r.min_p, audio.len() as f64 / bj_voice::RATE as f64, if gpu { "GPU" } else { "CPU" }, r.no_speech);
+    println!("text: {text:?}\nheard: {heard:?}\nunsure words: {:?}\nconfidence: {:.2} (lowest word {:.2}), check: {check:?}\nwhisper: {ms:.0} ms for {:.1} s audio (model load {load_ms:.0} ms, {}, no-speech p {:.2})", r.unsure, r.conf, r.min_p, audio.len() as f64 / bj_voice::RATE as f64, if gpu { "GPU" } else { "CPU" }, r.no_speech);
     if dry {
         return Ok(());
     }

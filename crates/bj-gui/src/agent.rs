@@ -766,6 +766,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     json!({
                         "text": if quiet { diary::ignored_text(&t.text) } else { json!(t.text.trim()) },
                         "kind": kind, "sure": (t.conf as f64 * 100.0).round() / 100.0, "unsure": matches!(t.check, Check::Unsure { .. }),
+                        "unsure_words": if quiet { json!([]) } else { json!(t.unsure) },
                         "ready_ms": t.latency.as_millis() as u64, "audio_ms": t.audio_ms, "keyed": keyed,
                         "paused": shared.paused.load(Ordering::SeqCst), "busy": shared.busy.load(Ordering::SeqCst),
                     }),
@@ -786,6 +787,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                         if let Some(cmd) = bj_voice::looks_like_command(rest) {
                             let id = shared.id();
                             shared.send(Event::VoiceJob { id, intent: cmd.clone(), heard_ms: t.latency.as_millis() as u32 });
+                            bj_exec::mark_spoken(&cmd, &t.unsure);
                             let _ = jobs.send(Job { id, intent: cmd, t_submit: Instant::now(), verify: None });
                         }
                     }
@@ -836,7 +838,9 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                         beep();
                         let id = shared.id();
                         shared.send(Event::VoiceJob { id, intent: words.trim().to_string(), heard_ms: t.latency.as_millis() as u32 });
-                        let _ = jobs.send(Job { id, intent: f.with_answer(&words), t_submit: Instant::now() - t.latency, verify: None });
+                        let intent = f.with_answer(&words);
+                        bj_exec::mark_spoken(&intent, &t.unsure);
+                        let _ = jobs.send(Job { id, intent, t_submit: Instant::now() - t.latency, verify: None });
                         continue;
                     }
                 }
@@ -922,6 +926,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 let id = shared.id();
                 shared.active.lock().unwrap().push((id, cmd.clone(), Instant::now()));
                 shared.send(Event::VoiceJob { id, intent: cmd.clone(), heard_ms: t.latency.as_millis() as u32 });
+                bj_exec::mark_spoken(&cmd, &t.unsure);
                 let _ = jobs.send(Job { id, intent: cmd, t_submit: Instant::now() - t.latency, verify });
             }
             break;

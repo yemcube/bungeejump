@@ -244,6 +244,31 @@ fn run_command_in(
     Ok((out, ex.route))
 }
 
+/// Requests that came from the microphone, with the words speech-to-text was unsure of: the
+/// planner reads such a request as possibly misheard ("fast profile" -> "first profile").
+static SPOKEN: std::sync::Mutex<Vec<(String, Vec<String>, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// `intent` was spoken; `unsure` are the words the recognizer was least sure of.
+pub fn mark_spoken(intent: &str, unsure: &[String]) {
+    let k = intent.trim().to_lowercase();
+    if k.is_empty() {
+        return;
+    }
+    let mut v = SPOKEN.lock().unwrap();
+    v.retain(|(i, _, at)| *i != k && at.elapsed() < Duration::from_secs(600));
+    v.push((k, unsure.to_vec(), Instant::now()));
+    if v.len() > 32 {
+        v.remove(0);
+    }
+}
+
+/// Some(unsure words) when `intent` (or the request it was made from) was spoken.
+pub fn spoken_words(intent: &str) -> Option<Vec<String>> {
+    let k = intent.trim().to_lowercase();
+    let v = SPOKEN.lock().unwrap();
+    v.iter().rev().find(|(i, _, _)| k == *i || k.contains(i.as_str()) || (i.len() > 8 && i.contains(k.as_str()))).map(|(_, u, _)| u.clone())
+}
+
 /// Names the user said "no" to this session ("open cloud" -> "Did you mean Cloudflare?" -> no):
 /// not offered again for that word.
 static REJECTED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
@@ -304,9 +329,24 @@ pub fn route_open(p: &mut dyn Platform, name: &str) -> OpenRoute {
     match pick {
         // A near name is offered only for a short name that was probably misheard ("jim" ->
         // Gmail); a longer phrase is a task for the planner, not a misspelt app.
-        Some((s, sc)) if sc >= MAYBE && name.split_whitespace().count() <= 2 && !rejected(name, s) => OpenRoute::Suggest(s.to_string()),
+        // Nor is a thing inside an app ("open first profile", "open the drafts tab", misheard as
+        // "fast profile"): the planner finds it on the screen.
+        Some((s, sc)) if sc >= MAYBE && name.split_whitespace().count() <= 2 && !names_ui_part(name) && !rejected(name, s) => OpenRoute::Suggest(s.to_string()),
         _ => OpenRoute::Unknown,
     }
+}
+
+/// "first profile", "drafts tab", "new chat": the name ends in a word for a part of an app's
+/// screen, so it is not an app or website.
+fn names_ui_part(name: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "profile", "profiles", "tab", "tabs", "page", "chat", "draft", "drafts", "folder", "file", "account", "window", "menu",
+        "settings", "option", "options", "button", "link", "video", "song", "email", "mail", "message", "inbox", "list", "section",
+        "panel", "layer", "frame", "item", "one",
+    ];
+    let n = name.trim().to_lowercase();
+    let words: Vec<&str> = n.split_whitespace().collect();
+    words.len() >= 2 && PARTS.contains(words.last().unwrap())
 }
 
 /// Append-only audit log of every step, confirmation and run outcome (review C8/M4).
@@ -1303,10 +1343,26 @@ impl<'a> Executor<'a> {
             }
             Expect::Gone(t) => {
                 let sel = self.selector(t)?;
+                // An id names an element of the snapshot the planner saw. When the window rebuilds
+                // its content, the cached element can still describe itself as it was: it is gone
+                // once the live window has no element with its role and name.
+                let named = match &sel {
+                    Selector::Index(_) => self
+                        .p
+                        .resolve(&sel, Duration::ZERO)
+                        .ok()
+                        .and_then(|r| self.p.describe(r).ok())
+                        .filter(|n| !n.name.trim().is_empty())
+                        .map(|n| Selector::Query { role: Some(n.role), name: Some(n.name), name_re: None, automation_id: None }),
+                    _ => None,
+                };
                 self.wait_until(timeout, |me| match &sel {
                     Selector::Index(_) => {
-                        let r = me.p.resolve(&sel, Duration::ZERO)?;
-                        Ok(me.p.describe(r).map(|n| n.offscreen || n.rect.is_empty()).unwrap_or(true))
+                        let Ok(r) = me.p.resolve(&sel, Duration::ZERO) else { return Ok(true) };
+                        if me.p.describe(r).map(|n| n.offscreen || n.rect.is_empty()).unwrap_or(true) {
+                            return Ok(true);
+                        }
+                        Ok(named.as_ref().is_some_and(|q| me.p.resolve(q, Duration::ZERO).is_err()))
                     }
                     Selector::Query { .. } => Ok(me.p.resolve(&sel, Duration::ZERO).is_err()),
                 })
@@ -2111,6 +2167,7 @@ impl<'a> Executor<'a> {
                 lessons,
                 plan: self.plan.clone(),
                 at: self.at,
+                spoken: spoken_words(intent),
             };
             let (tx, rx) = mpsc::channel();
             let pl = planner.clone();
@@ -2749,6 +2806,25 @@ fn norm_label(s: &str) -> String {
 #[cfg(test)]
 mod safety_tests {
     use super::*;
+
+    #[test]
+    fn ui_parts_are_not_app_names() {
+        assert!(names_ui_part("fast profile"));
+        assert!(names_ui_part("push profile"));
+        assert!(names_ui_part("drafts tab"));
+        assert!(!names_ui_part("profile"));
+        assert!(!names_ui_part("jim"));
+        assert!(!names_ui_part("fast copy"));
+    }
+
+    #[test]
+    fn spoken_requests_are_remembered() {
+        mark_spoken("Open fast profile", &["fast".to_string()]);
+        assert_eq!(spoken_words("open fast profile"), Some(vec!["fast".to_string()]));
+        // The answer to a question keeps the spoken request inside it.
+        assert!(spoken_words("open fast profile\nYou asked: \"Which?\" The user answered: \"first\"").is_some());
+        assert_eq!(spoken_words("open notepad and type hi"), None);
+    }
 
     fn tabs(titles: &[&str]) -> Vec<TabInfo> {
         let w = WindowInfo { handle: 1, pid: 1, title: "x - Google Chrome".into(), class: String::new(), process: "chrome.exe".into() };

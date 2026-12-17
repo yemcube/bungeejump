@@ -25,6 +25,7 @@ Last run (17 Dec 2026):
 | voice | 3 rounds × 114 clips: 113 right, 1 asked first, 0 wrong |
 | e2e | 9/9 (3 rounds × 3) |
 | speed | 15/15 (3 rounds × 5); Stop took 14-34 ms |
+| hearing | 27/27 (3 rounds × 9) with the real AI (Haiku) on test windows; misheard words reach the right button |
 
 ## 1. Hearing: speech to words
 
@@ -121,6 +122,22 @@ take effect, and a request said while another ran started right after Stop.
 | 7.7 | The AI wants a web lookup before trying anything ("select drafts") | 2.4 s lookup first | Told to try from the screen first; lookups only after a try fails, or when you ask how to do something | code |
 | 7.8 | Is it working or stuck? | "Thinking…" with no clock | A running clock first, then what it is doing and the last step done: "4s · checking the screen… · did: click “Drafts”". Pressing Stop shows "stopping…" at once | GUI check |
 | 7.9 | A request said while another runs | The bar showed the waiting one ("starting…") and hid the one running | The bar shows the one running | code |
+
+## 8. A word misheard as a sound-alike: read it from the screen
+
+`tests/live/hearing.py` runs the real AI against test windows with real buttons (one like a profile
+picker: Asha, Ravi, Guest; one like a mail app: Inbox, Drafts, New draft, Settings). Only the
+test windows can be touched, and no screenshots are sent.
+
+| # | Case | Before | Now | Test |
+|---|---|---|---|---|
+| 8.1 | "open first profile" heard as "open fast profile", "post profile", "open push profile" in a profile picker | "I don't see a profile called fast profile… which one?", or "Did you mean FastCopy?" | Opens the first profile | hearing |
+| 8.2 | "click new draft" heard as "click on new graph"; "settings" as "sittings"; "drafts" as "drops" | Asked "I don't see a graph" | Presses New draft, Settings, Drafts | hearing |
+| 8.3 | How the AI knows | It did not know the words came from speech | A spoken request is marked SPOKEN, with the words Whisper was least sure of (lowest token probability under 0.5, or where its two readings disagree) marked UNSURE. The AI reads a word that does not fit the screen as the nearest-sounding word or button that does, and acts; it asks only when two readings both fit. Typed requests are taken as written | unit, hearing |
+| 8.4 | After acting on its reading | Looked for the misheard words again ("push profile is not on this screen") and failed or asked | Keeps its reading and checks the result by it | hearing |
+| 8.5 | "open <something> profile/tab/page/chat/draft/folder…" that sounds like an app ("fast profile" ~ FastCopy) | "Did you mean FastCopy?" | A part of an app, not an app: the AI looks for it on the screen | unit |
+| 8.6 | Controls: "open the second profile", "open guest profile", "click inbox" | The second-profile case pressed the right button, then thought it had not worked and kept going (16 s, failed). A button's id pointed at a different element after the window rebuilt itself | Fixed: a button counts as gone when the window no longer has one with its name. Done in 1-2.5 s | hearing |
+| 8.7 | How often words are flagged | - | 5 of 57 noisy recordings had unsure words, and they were the right ones ("Open to load" for "Open Claude": "to", "load") | voice |
 
 ## Known limits
 

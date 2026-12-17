@@ -175,7 +175,7 @@ pub fn serve(args: &[String]) -> ! {
                 Check::Unsure { alt } => ("U", alt.as_deref()),
             };
             say(format!(
-                "T\t{kind}\t{}\t{}\t{}\t{check}\t{}\t{}\t{}\t{}\t{}",
+                "T\t{kind}\t{}\t{}\t{}\t{check}\t{}\t{}\t{}\t{}\t{}\t{}",
                 esc(heard),
                 esc(&t.text),
                 t.conf,
@@ -183,7 +183,8 @@ pub fn serve(args: &[String]) -> ! {
                 esc(alt.unwrap_or("")),
                 t.latency.as_millis(),
                 t.whisper.as_millis(),
-                t.audio_ms
+                t.audio_ms,
+                esc(&t.unsure.join(" "))
             ));
         }
     }
@@ -226,6 +227,7 @@ fn parse_transcript(f: &[&str]) -> Option<Transcript> {
         latency: Duration::from_millis(f[7].parse().ok()?),
         whisper: Duration::from_millis(f[8].parse().ok()?),
         audio_ms: f[9].parse().ok()?,
+        unsure: f.get(10).map(|u| unesc(u).split(' ').filter(|w| !w.is_empty()).map(String::from).collect()).unwrap_or_default(),
     })
 }
 
