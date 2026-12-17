@@ -25,6 +25,8 @@ pub enum Reflex {
     Close { app: Option<String>, all: bool },
     /// Close the current tab (ctrl+w in the front window).
     CloseTab,
+    /// A new tab in the front browser window (or the first browser window): ctrl+t.
+    NewTab,
     /// Move the front window (or the app's) to a part of the screen (see `Platform::place_window`).
     Place { app: Option<String>, place: &'static str },
     /// Keep a fact about the user ("remember my brand is Acme").
@@ -87,11 +89,13 @@ fn window_words(app: &str) -> Option<String> {
 /// Window, tab and memory commands: "close it", "close chrome", "move this to the left half",
 /// "put chrome in the top right corner", "remember my brand is Acme".
 fn windows_and_memory(s: &str) -> Option<Reflex> {
-    static W: OnceLock<[Regex; 9]> = OnceLock::new();
-    let [close_this, close_tab, close_app, place_to, place_bare, make_size, remember, forget, recall] = W.get_or_init(|| {
+    static W: OnceLock<[Regex; 10]> = OnceLock::new();
+    let [close_this, close_tab, new_tab, close_app, place_to, place_bare, make_size, remember, forget, recall] = W.get_or_init(|| {
         [
             re(r"^(?:close|shut)(?:\s+(?:it|this|that|this window|that window|the window|the current window|current window|window))?$"),
             re(r"^close\s+(?:this|the|that|current|the current)\s+tab$"),
+            // "open your tab" is how Whisper often hears "open new tab".
+            re(r"^(?:open\s+|start\s+)?(?:a\s+|another\s+|one\s+)?(?:new|your|a new)\s+tab(?:\s+(?:in|on)\s+(?:the\s+)?(?:browser|chrome|edge|firefox|brave))?$"),
             re(r"^(close|shut|quit|exit)\s+(?:the\s+|all\s+(?:the\s+)?)?([a-z0-9][a-z0-9 .+&'-]{0,30}?)(?:\s+(windows?|app|application|completely))?$"),
             re(r"^(?:move|put|snap|place|send|drag|throw)\s+(?:(.+?)\s+)?(?:to|on|into|in|at|onto|over to)\s+(.+?)(?:\s+(?:of|on)\s+(?:the|my)\s+(?:screen|monitor|display))?$"),
             re(r"^(?:snap|move|put)\s+(?:(?:it|this|that|this window|the window)\s+)?((?:top|bottom|upper|lower)?\s*(?:left|right|top|bottom|up|down))$"),
@@ -120,6 +124,9 @@ fn windows_and_memory(s: &str) -> Option<Reflex> {
     }
     if close_tab.is_match(s) {
         return Some(Reflex::CloseTab);
+    }
+    if new_tab.is_match(s) {
+        return Some(Reflex::NewTab);
     }
     if let Some(c) = close_app.captures(s) {
         let app = c[2].trim();
@@ -523,6 +530,10 @@ mod tests {
         assert_eq!(parse("close the chrome window"), close(Some("chrome"), false));
         assert_eq!(parse("quit spotify"), close(Some("spotify"), true));
         assert_eq!(parse("close this tab"), Some(Reflex::CloseTab));
+        assert_eq!(parse("open new tab"), Some(Reflex::NewTab));
+        assert_eq!(parse("Open your tab."), Some(Reflex::NewTab));
+        assert_eq!(parse("new tab in chrome"), Some(Reflex::NewTab));
+        assert_eq!(parse("open a new tab and search cats"), None);
         assert_eq!(parse("close the file"), None);
         let place = |app: Option<&str>, p: &'static str| Some(Reflex::Place { app: app.map(String::from), place: p });
         assert_eq!(parse("move this window to a quarter of the screen"), place(None, "quarter"));
@@ -540,7 +551,7 @@ mod tests {
         // Not reflexes:
         assert_eq!(parse("Open Notepad, type hello and save it"), None);
         assert_eq!(parse("open the file report.docx"), None);
-        assert_eq!(parse("open a new tab"), None);
+        assert_eq!(parse("open a new tab"), Some(Reflex::NewTab));
         assert_eq!(parse("open the frobnicator settings"), None);
         assert_eq!(parse("up"), None);
     }

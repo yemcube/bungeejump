@@ -351,6 +351,49 @@ impl<'a> Executor<'a> {
         }
     }
 
+    /// A step that writes a message the user never described (see `invented_text`).
+    fn made_up(&self, s: &Step) -> bool {
+        match &s.op {
+            Op::Type(t) | Op::SetValue(_, t) => invented_text(&self.intent_lc, t),
+            Op::OpenUrl { url, .. } => url_body(url).is_some_and(|b| invented_text(&self.intent_lc, &b)),
+            _ => false,
+        }
+    }
+
+    /// Open a web page. In the browser window the user is in, it goes into the current tab when
+    /// that tab is empty (New Tab) or already on that site ("search X" while on YouTube); anything
+    /// else gets a new tab, so nothing open is lost.
+    fn open_url_smart(&mut self, url: &str, browser: Option<&str>, here: Option<WindowInfo>) -> Result<&'static str> {
+        let here = match here {
+            Some(w) => Some(w),
+            None => self.p.foreground_window().ok(),
+        };
+        let wants_new = ["new tab", "new window", "another tab", "separate tab"].iter().any(|w| self.intent_lc.contains(w));
+        let reuse = here.filter(|w| {
+            !self.opts.background
+                && !wants_new
+                && is_browser(&w.process)
+                && browser.is_none_or(|b| browser_matches(b, &w.process))
+                && (blank_tab(&w.title) || on_site(&w.title, url))
+        });
+        if let Some(w) = reuse {
+            let full = if url.starts_with("http") || url.starts_with("mailto:") { url.to_string() } else { format!("https://{url}") };
+            self.trace.ev("open_url_same_tab", json!({ "window": w.title }));
+            self.allowed_pids.insert(w.pid);
+            self.p.activate(&w)?;
+            self.p.inject_keys("ctrl+l")?;
+            std::thread::sleep(Duration::from_millis(60));
+            self.p.inject_text(&full)?;
+            self.p.inject_keys("enter")?;
+            return Ok("same_tab");
+        }
+        self.p.open_url(url, browser)?;
+        if let Ok(w) = self.p.foreground_window() {
+            self.allowed_pids.insert(w.pid);
+        }
+        Ok("open_url")
+    }
+
     fn emit(&self, e: RunEvent) {
         if let Some(f) = &self.opts.on_event {
             f(e);
@@ -561,7 +604,8 @@ impl<'a> Executor<'a> {
             }
         }
         if let Op::OpenUrl { url, .. } = &s.op {
-            if !url_related(url, &self.intent_lc) {
+            let same_site = self.observed.as_ref().is_some_and(|w| on_site(&w.title, url));
+            if !url_related(url, &self.intent_lc) && !same_site {
                 return Ok(Some(format!("open {}, a site your request did not name", url_host(url))));
             }
         }
@@ -869,11 +913,8 @@ impl<'a> Executor<'a> {
                 via = "scroll_at";
             }
             Op::OpenUrl { url, browser } => {
-                self.p.open_url(url, browser.as_deref())?;
-                if let Ok(w) = self.p.foreground_window() {
-                    self.allowed_pids.insert(w.pid);
-                }
-                via = "open_url";
+                let here = self.observed.clone();
+                via = self.open_url_smart(url, browser.as_deref(), here)?;
             }
             Op::Look => {
                 self.want_look = true;
@@ -1210,7 +1251,7 @@ impl<'a> Executor<'a> {
                 }
                 Reflex::OpenUrl { url, browser } => {
                     first(self);
-                    self.p.open_url(url, browser.as_deref())?;
+                    self.open_url_smart(url, browser.as_deref(), target.clone())?;
                     Ok(format!("opened {url}{}", browser.as_deref().map(|b| format!(" in {b}")).unwrap_or_default()))
                 }
                 Reflex::Settings { page, uri } => {
@@ -1266,6 +1307,16 @@ impl<'a> Executor<'a> {
                         self.p.close_window(w)?;
                     }
                     Ok(format!("closed {}", wins.iter().map(|w| format!("\"{}\"", w.title)).collect::<Vec<_>>().join(", ")))
+                }
+                Reflex::NewTab => {
+                    let w = match target.clone().filter(|w| is_browser(&w.process)) {
+                        Some(w) => w,
+                        None => self.p.windows()?.into_iter().find(|w| is_browser(&w.process)).ok_or_else(|| anyhow!("no browser window is open"))?,
+                    };
+                    self.p.activate(&w)?;
+                    first(self);
+                    self.p.inject_keys("ctrl+t")?;
+                    Ok(format!("new tab in \"{}\"", w.title))
                 }
                 Reflex::CloseTab => {
                     let w = match target.clone() {
@@ -1541,6 +1592,12 @@ impl<'a> Executor<'a> {
                         }
                         for item in parse_line(&l) {
                             match item {
+                                Ok(Line::Step(s)) if self.made_up(&s) => {
+                                    // The user said who it is to (or nothing) but not what it should say:
+                                    // ask instead of writing a message for them.
+                                    self.trace.ev("made_up_text", json!({ "step": s.raw }));
+                                    return Ok(Outcome::Asked("What should it say?".into()));
+                                }
                                 Ok(Line::Step(s)) if !held.is_empty() => held.push((s, String::new())),
                                 Ok(Line::Step(s)) if !self.opts.yes && matches!(self.risk(&s), Ok(Some(_))) => {
                                     let reason = self.risk(&s).ok().flatten().unwrap_or_default();
@@ -1781,6 +1838,115 @@ pub fn url_related(url: &str, intent_lc: &str) -> bool {
     host == "google.com" && words.iter().any(|w| search.contains(w)) && url.contains("/search")
 }
 
+const BROWSER_EXES: &[&str] = &["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "comet.exe", "arc.exe",
+    "google chrome", "microsoft edge", "firefox", "brave browser", "opera", "safari", "arc", "vivaldi"];
+
+pub fn is_browser(process: &str) -> bool {
+    BROWSER_EXES.contains(&process.to_lowercase().as_str())
+}
+
+fn browser_matches(name: &str, process: &str) -> bool {
+    let n = name.trim().to_lowercase().replace("google ", "").replace("microsoft ", "");
+    let p = process.to_lowercase();
+    match n.as_str() {
+        "edge" => p.contains("msedge") || p.contains("edge"),
+        n => p.contains(n),
+    }
+}
+
+/// The page title part of a browser window title ("YouTube - Google Chrome" -> "youtube").
+fn page_title(title: &str) -> String {
+    let t = title.to_lowercase();
+    let mut t = t.as_str();
+    for suffix in [" - google chrome", " - microsoft\u{200b} edge", " - microsoft edge", " — mozilla firefox", " - mozilla firefox", " - brave", " - opera", " - vivaldi"] {
+        if let Some(x) = t.strip_suffix(suffix) {
+            t = x;
+            break;
+        }
+    }
+    // "Profile 1 - Microsoft Edge" style prefixes are rare; tab counts like "(63) YouTube" are not.
+    t.trim_start_matches(|c: char| c == '(' || c.is_ascii_digit() || c == ')' || c == ' ').trim().to_string()
+}
+
+/// An empty tab: New Tab, a start page, or nothing.
+fn blank_tab(title: &str) -> bool {
+    let t = page_title(title);
+    t.is_empty() || t == "google chrome" || t == "mozilla firefox" || t == "microsoft edge" || t.starts_with("new tab") || t == "start page" || t == "speed dial"
+}
+
+/// The window's tab is already on this URL's site ("(63) YouTube - Google Chrome" and youtube.com).
+pub fn on_site(title: &str, url: &str) -> bool {
+    let host = url_host(url);
+    let labels: Vec<&str> = host.split('.').collect();
+    let name = match host.as_str() {
+        "mail.google.com" => "gmail",
+        "docs.google.com" => "google docs",
+        "drive.google.com" => "google drive",
+        "x.com" | "twitter.com" => " / x",
+        _ if labels.len() >= 2 => labels[labels.len() - 2],
+        _ => return false,
+    };
+    name.len() >= 3 && page_title(title).contains(name)
+}
+
+/// Words the user said in a request: the request itself and their answers, not the questions.
+fn user_words(intent_lc: &str) -> Vec<String> {
+    let mut text = intent_lc.lines().next().unwrap_or("").to_string();
+    let mut rest = intent_lc;
+    while let Some(i) = rest.find("the user answered:") {
+        rest = &rest[i + 18..];
+        let ans = rest.split(['\n']).next().unwrap_or("");
+        text.push(' ');
+        text.push_str(ans);
+    }
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| w.len() > 1).map(|w| w.trim_matches('\'').to_string()).collect()
+}
+
+/// A message the planner made up: the request is to write something, the user gave no topic
+/// (only "compose", or who it is to), and the text is long and in words the user never said.
+pub fn invented_text(intent_lc: &str, text: &str) -> bool {
+    if intent_lc.is_empty() || !memory::is_writing(intent_lc) {
+        return false;
+    }
+    const FILLER: &[&str] = &["write", "draft", "compose", "email", "mail", "message", "reply", "send", "to", "it", "a", "an", "the", "new",
+        "gmail", "outlook", "this", "that", "for", "me", "please", "and", "is", "an", "e-mail", "open", "in", "on", "chrome", "start", "make"];
+    let said = user_words(intent_lc);
+    let topic = said.iter().filter(|w| !FILLER.contains(&w.as_str())).count();
+    if topic >= 2 {
+        return false;
+    }
+    const COMMON: &[&str] = &["i", "you", "the", "a", "an", "and", "to", "of", "it", "is", "be", "on", "in", "for", "we", "me", "my", "your",
+        "that", "this", "with", "at", "are", "am", "will", "can", "let", "know", "if", "so", "as"];
+    let words: Vec<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1 && !COMMON.contains(w)).map(String::from).collect();
+    let novel = words.iter().filter(|w| !said.contains(w)).count();
+    words.len() >= 8 && novel * 10 >= words.len() * 8
+}
+
+/// The body= text of a draft URL (Gmail compose, mailto:), decoded.
+fn url_body(url: &str) -> Option<String> {
+    let q = url.split_once('?')?.1;
+    let raw = q.split('&').find_map(|kv| kv.strip_prefix("body="))?;
+    let mut out = Vec::new();
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
+                    out.push(v);
+                    i += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// Apps that draw their content without accessible elements: always send a screenshot.
 fn is_canvas(w: &WindowInfo) -> bool {
     const PROCS: &[&str] = &["figma.exe", "mspaint.exe", "photoshop.exe", "illustrator.exe", "canva.exe", "miro.exe", "blender.exe",
@@ -1876,6 +2042,17 @@ mod safety_tests {
         assert!(url_related("https://amazon.in/s?k=shoes", "find shoes on amazon"));
         assert!(!url_related("https://evil.example/?d=secret", "draft an email to amma"));
         assert!(!url_related("https://www.google.com/maps", "open gmail"));
+        assert!(on_site("(63) YouTube - Google Chrome", "https://www.youtube.com/results?search_query=x"));
+        assert!(on_site("Inbox (3) - someone - Gmail - Google Chrome", "https://mail.google.com/mail/?view=cm"));
+        assert!(!on_site("(63) YouTube - Google Chrome", "https://www.google.com/search?q=x"));
+        assert!(blank_tab("New Tab - Google Chrome") && blank_tab("New tab - Microsoft\u{200b} Edge") && !blank_tab("YouTube - Google Chrome"));
+        let ask = "compose\nyou asked: “who is it to, and what should it say?” the user answered: “write it to pawan”";
+        assert!(invented_text(ask, "Hello Pawan,\n\nI hope you are doing well. I wanted to follow up on the matter we discussed. Please let me know when you are available.\n\nBest regards"));
+        assert!(!invented_text(ask, "pawan"));
+        assert!(!invented_text("email ravi that i will be late for the friday meeting", "Hi Ravi, I will be late for the Friday meeting today. Sorry about that, see you soon."));
+        assert!(!invented_text("reply yes", "Yes, sounds good! See you then."));
+        assert!(!invented_text("open notepad and type a poem about rain", "Rain taps softly on the glass tonight, silver threads of quiet light"));
+        assert_eq!(url_body("https://mail.google.com/mail/?view=cm&to=&su=Hi&body=Hello+there%2C+friend").as_deref(), Some("Hello there, friend"));
         // Typing a related URL is not a foreign token.
         assert!(foreign_tokens("https://mail.google.com", "go to the gmail").is_empty());
         assert_eq!(url_host("https://www.YouTube.com/watch?v=1"), "youtube.com");

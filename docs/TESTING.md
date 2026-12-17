@@ -28,8 +28,10 @@ typed, what you expected and what happened, then send the log (see "Reporting a 
 
 ## 2. The pill (top of the screen)
 
-- [ ] The microphone icon on the pill pauses listening (it shows a slash); click again to resume. The full
-      window has "Pause listening" / "Resume listening" buttons too.
+- [ ] The microphone icon on the pill pauses (it shows a slash); click again to resume. The waves icon next to
+      it turns hands-free on/off (teal when on). The full window has a Paused · Listening · Hands-free switch.
+- [ ] Paused means nothing at all: talk, say "Bungee …", hold the talk key, say "stop": nothing happens. A task
+      that was running stops the moment you pause. Quit and restart: still paused (same for hands-free).
 - [ ] It sits top centre, always on top, never steals focus (keep typing in Notepad while it changes).
 - [ ] No box or shadow around it on a light and on a dark wallpaper.
 - [ ] Drag moves it; the position is kept after a restart. Double-click opens the full window.
@@ -71,7 +73,7 @@ Chatter must be ignored:
 - [ ] Hold it, say "open", pause a second, say "Notepad", let go: one command ("open Notepad"); a pause
       while holding does not cut you off, and it starts the moment you let go (no waiting for silence).
 - [ ] Hold it and give a command while another task is still running: it says "Next: …" and runs it after.
-- [ ] Hold it while paused: still works for that sentence.
+- [ ] While paused the key does nothing either; resume first (switch, microphone, or Ctrl+Alt+Space).
 - [ ] Double-press quickly: "Hands-free on". Every sentence is a command now; double-press again to stop.
 - [ ] Settings > Listening > Talk key: click the key cap, press Right Alt (or F8…): it changes right away.
       Esc while it says "Press a key…" cancels. "Turn off" disables it.
@@ -94,6 +96,11 @@ Chatter must be ignored:
       the small profile window closes, the main Chrome window stays.
 - [ ] "Move this window to a quarter of the screen", "snap left", "put Chrome in the top right corner",
       "move it to the center", "move it to the other monitor" (with two screens): instant, no AI used.
+- [ ] Chrome on a New Tab: "open YouTube" loads in that tab (no second tab). On YouTube: "search for Arijit
+      Singh songs" searches in the same tab, without asking "OK to open youtube.com?". "Open new tab" opens one
+      (no AI). On any other page, "open Gmail" opens a new tab so the page you were on stays.
+- [ ] "Compose" in Gmail asks who and what; answer only "to Pavan": it fills Pavan and asks "What should it
+      say?" instead of writing an email for you.
 - [ ] "Quit Notepad" (on a test Notepad, not one with your notes): every Notepad window closes (asks to save).
 - [ ] Longer task: "subscribe to Veritasium on YouTube". The pill shows "step 1 of 3 · Open the channel…", and
       the window's Now page shows the steps ticking off on the right. Before acting it shows "Thinking…",

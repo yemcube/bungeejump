@@ -170,6 +170,8 @@ pub struct Shared {
     pub note_for: Mutex<Option<(u64, Instant)>>,
     /// Push-to-talk flag of the running listener (set while the talk key is held).
     pub ptt: Mutex<Option<Arc<AtomicBool>>>,
+    /// Requests with a lower id were queued before the last pause: they are dropped, not run.
+    pub cancel_below: AtomicU64,
 }
 
 impl Shared {
@@ -232,6 +234,59 @@ impl Shared {
     }
 
     /// Was the talk key in use while this speech was spoken (`start`..`end`)?
+    /// Pause (or resume) listening. Paused means nothing at all: the microphone is muted, the
+    /// task that is running stops, queued voice requests are dropped and an open question is
+    /// answered "no". Only Resume (button, hotkey, double-press of the talk key) brings it back.
+    pub fn set_paused(&self, p: bool) {
+        if self.paused.swap(p, Ordering::SeqCst) == p {
+            return;
+        }
+        self.mute.store(p, Ordering::SeqCst);
+        if p {
+            self.cancel_below.store(self.next_id.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.wake_now.store(false, Ordering::SeqCst);
+            self.follow.lock().unwrap().take();
+            self.note_for.lock().unwrap().take();
+            if let Some(h) = self.ptt.lock().unwrap().as_ref() {
+                h.store(false, Ordering::SeqCst);
+            }
+            if self.asking() {
+                self.answer(false);
+            }
+            if task_running() {
+                stop_current();
+            }
+        }
+        diary::write("pause", json!({ "paused": p }));
+        self.send(Event::Info(if p { "Paused · I won't hear or do anything until you resume".into() } else { "Listening".to_string() }));
+        self.ctx.request_repaint();
+    }
+
+    pub fn hands_free(&self) -> bool {
+        self.talk.load(Ordering::SeqCst) == TALK_FREE
+    }
+
+    /// Hands-free: every sentence is a command (no wake word, no key). Turning it on resumes.
+    pub fn set_hands_free(&self, on: bool) {
+        if self.hands_free() == on {
+            if on {
+                self.set_paused(false);
+            }
+            return;
+        }
+        self.talk.store(if on { TALK_FREE } else { TALK_IDLE }, Ordering::SeqCst);
+        diary::write("talk", json!({ "what": if on { "hands-free on" } else { "hands-free off" } }));
+        if on {
+            if self.paused.load(Ordering::SeqCst) {
+                self.set_paused(false);
+            }
+            self.send(Event::Info("Hands-free on · everything you say is a command".into()));
+        } else {
+            self.send(Event::Info("Hands-free off".into()));
+        }
+        self.ctx.request_repaint();
+    }
+
     pub fn keyed(&self, start: Instant, end: Instant) -> bool {
         keyed(self.talk.load(Ordering::SeqCst), *self.talk_span.lock().unwrap(), start, end)
     }
@@ -317,6 +372,11 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                 std::thread::sleep(Duration::from_secs(45));
             });
             for job in jobs {
+                if job.id < shared.cancel_below.load(Ordering::SeqCst) {
+                    diary::write("dropped", json!({ "id": job.id, "why": "paused" }));
+                    shared.send(Event::Finished { id: job.id, outcome: "Cancelled: paused".into(), ok: false, route: "", ms: 0 });
+                    continue;
+                }
                 diary::write("run", json!({ "id": job.id, "intent": job.intent, "verify_first": job.verify.is_some() }));
                 let planner: Option<Arc<dyn Planner>> = shared.planner.lock().unwrap().clone();
                 shared.busy.store(true, Ordering::SeqCst);
@@ -574,6 +634,10 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                         shared.ctx.request_repaint();
                     }
                 }
+                // Paused keeps the microphone muted (speaking unmutes it when done).
+                if shared.paused.load(Ordering::SeqCst) && !shared.mute.load(Ordering::SeqCst) {
+                    shared.mute.store(true, Ordering::SeqCst);
+                }
                 let t = match listener.rx.recv_timeout(Duration::from_millis(40)) {
                     Ok(t) => t,
                     Err(RecvTimeoutError::Timeout) => continue,
@@ -581,6 +645,10 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     Err(RecvTimeoutError::Disconnected) if listener.crashed.load(Ordering::SeqCst) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
+                // Paused: nothing heard does anything (the microphone is muted too).
+                if shared.paused.load(Ordering::SeqCst) {
+                    continue;
+                }
                 // For the log: the kind of sentence and its timing, never the words.
                 let kind = match &t.heard {
                     bj_voice::Heard::Command(_) => "command",
@@ -749,14 +817,12 @@ pub fn beep() {
 fn on_hotkey(shared: &Shared, last: &mut Instant) {
     let again = last.elapsed() < Duration::from_secs(8);
     *last = Instant::now();
-    if shared.paused.swap(false, Ordering::SeqCst) {
+    if shared.paused.load(Ordering::SeqCst) {
         beep();
-        shared.send(Event::Info("Listening".into()));
+        shared.set_paused(false);
     } else if again {
-        shared.paused.store(true, Ordering::SeqCst);
-        shared.wake_now.store(false, Ordering::SeqCst);
+        shared.set_paused(true);
         *last = Instant::now() - Duration::from_secs(60);
-        shared.send(Event::Info("Paused".into()));
     } else {
         beep();
         shared.wake_now.store(true, Ordering::SeqCst);
@@ -846,16 +912,7 @@ pub fn spawn_talk(shared: Arc<Shared>) {
                             let double = last_tap.is_some_and(|t| now.duration_since(t) < DOUBLE);
                             last_tap = if double { None } else { Some(now) };
                             if double {
-                                if was_free {
-                                    shared.talk.store(TALK_IDLE, Ordering::SeqCst);
-                                    diary::write("talk", json!({ "what": "hands-free off" }));
-                                    shared.send(Event::Info("Hands-free off".into()));
-                                } else {
-                                    shared.talk.store(TALK_FREE, Ordering::SeqCst);
-                                    diary::write("talk", json!({ "what": "hands-free on" }));
-                                    shared.paused.store(false, Ordering::SeqCst);
-                                    shared.send(Event::Info(format!("Hands-free on · double-press {} to stop", talk::key_name(talk::key()))));
-                                }
+                                shared.set_hands_free(!was_free);
                                 beep();
                             } else if !was_free {
                                 shared.talk.store(TALK_IDLE, Ordering::SeqCst);

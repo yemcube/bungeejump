@@ -304,6 +304,74 @@ pub fn mic(p: &egui::Painter, c: Pos2, size: f32, color: Color32, off: bool) {
     }
 }
 
+/// Sound waves either side of a dot: "always listening" (hands-free).
+pub fn waves(p: &egui::Painter, c: Pos2, size: f32, color: Color32) {
+    let s = size * 0.5;
+    let w = (size * 0.1).max(1.2);
+    let st = Stroke::new(w, color);
+    p.circle_filled(c, 0.2 * s, color);
+    for (r, side) in [(0.5, 1.0), (0.5, -1.0), (0.9, 1.0), (0.9, -1.0)] {
+        let n = 10;
+        let arc: Vec<Pos2> = (0..=n)
+            .map(|i| {
+                let a = -0.9 + 1.8 * i as f32 / n as f32;
+                c + Vec2::new(side * r * s * a.cos(), r * s * a.sin())
+            })
+            .collect();
+        p.add(egui::Shape::line(arc, st));
+    }
+}
+
+/// Width of `switch_at` for these options.
+pub fn switch_w(ui: &egui::Ui, options: &[&str]) -> f32 {
+    let font = semi(13.0);
+    options.iter().map(|o| ui.painter().layout_no_wrap(o.to_string(), font.clone(), Color32::WHITE).size().x + 24.0).sum::<f32>() + 6.0
+}
+
+/// A segmented switch drawn on a coloured field (the window's top band): a white chip slides to
+/// the chosen option. Returns its rect and whether the value changed.
+pub fn switch_at(ui: &mut egui::Ui, pos: Pos2, value: &mut u8, options: &[&str], ink: Color32, t: &Theme, key: &str, a: f32) -> (Rect, bool) {
+    let font = semi(13.0);
+    let widths: Vec<f32> = options.iter().map(|o| ui.painter().layout_no_wrap(o.to_string(), font.clone(), ink).size().x + 24.0).collect();
+    let rect = Rect::from_min_size(pos, Vec2::new(widths.iter().sum::<f32>() + 6.0, 32.0));
+    let id = egui::Id::unique(("switch", key));
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut x = rect.left() + 3.0;
+    let cells: Vec<Rect> = widths
+        .iter()
+        .map(|w| {
+            let c = Rect::from_min_size(Pos2::new(x, rect.top() + 3.0), Vec2::new(*w, rect.height() - 6.0));
+            x += w;
+            c
+        })
+        .collect();
+    let mut changed = false;
+    if resp.clicked() {
+        if let Some(i) = resp.interact_pointer_pos().and_then(|p| cells.iter().position(|c| p.x >= c.left() && p.x < c.right())) {
+            if *value as usize != i {
+                *value = i as u8;
+                changed = true;
+            }
+        }
+    }
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(16), alpha(ink, 0.07 * a), Stroke::new(1.0, alpha(ink, 0.22 * a)), egui::StrokeKind::Inside);
+    let sel = cells[(*value as usize).min(cells.len() - 1)];
+    let ctx = ui.ctx();
+    let l = motion::animate(ctx, id.with("l"), sel.left(), Feel::SMOOTH);
+    let r = motion::animate(ctx, id.with("r"), sel.right(), Feel::BOUNCY);
+    let chip = Rect::from_min_max(Pos2::new(l, sel.top()), Pos2::new(r.max(l + 8.0), sel.bottom()));
+    p.rect_filled(chip, CornerRadius::same(13), alpha(Color32::WHITE, a));
+    let hover = resp.hover_pos();
+    for (i, (c, o)) in cells.iter().zip(options).enumerate() {
+        let on = i == *value as usize;
+        let hot = hover.is_some_and(|h| c.contains(h));
+        let col = if on { t.ink } else if hot { ink } else { alpha(ink, 0.75) };
+        p.text(c.center(), egui::Align2::CENTER_CENTER, *o, if on { font.clone() } else { body(13.0) }, alpha(col, a));
+    }
+    (rect, changed)
+}
+
 /// Hover (0..1, springy) and press (0..1) state of a response, for lift and sink.
 pub fn hover_press(ctx: &egui::Context, id: egui::Id, resp: &Response) -> (f32, f32) {
     let h = motion::animate(ctx, id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, Feel::SNAPPY);

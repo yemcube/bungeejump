@@ -77,6 +77,8 @@ struct Settings {
     base_url: String,
     /// The first-run steps were completed.
     onboarded: bool,
+    /// How it listens, kept across restarts: 0 paused, 1 listening, 2 hands-free.
+    listen: u8,
 }
 
 impl Default for Settings {
@@ -103,6 +105,7 @@ impl Default for Settings {
             model: String::new(),
             base_url: String::new(),
             onboarded: false,
+            listen: 1,
         }
     }
 }
@@ -135,6 +138,7 @@ impl Settings {
             model: v["model"].as_str().unwrap_or_default().to_string(),
             base_url: v["base_url"].as_str().unwrap_or_default().to_string(),
             onboarded: b("onboarded", d.onboarded),
+            listen: n("listen", d.listen as u64).min(2) as u8,
             pos: match (v["x"].as_f64(), v["y"].as_f64()) {
                 (Some(x), Some(y)) => Some((x as f32, y as f32)),
                 _ => None,
@@ -149,6 +153,7 @@ impl Settings {
             "talk_key": self.talk_key, "key_only": self.key_only, "aura": self.aura, "diary": self.diary,
             "x": self.pos.map(|p| p.0), "y": self.pos.map(|p| p.1),
             "provider": self.provider, "model": self.model, "base_url": self.base_url, "onboarded": self.onboarded,
+            "listen": self.listen,
         })
         .to_string()
     }
@@ -442,7 +447,13 @@ impl App {
             last_done: Mutex::new(None),
             note_for: Mutex::new(None),
             ptt: Mutex::new(None),
+            cancel_below: Default::default(),
         });
+        match settings.listen {
+            0 => shared.set_paused(true),
+            2 => shared.set_hands_free(true),
+            _ => {}
+        }
         diary::set_enabled(settings.diary);
         diary::write("start", serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "talk_key": settings.talk_key, "key_only": settings.key_only, "wake_word": settings.wake }));
         shared.set_provider(settings.provider_cfg());
@@ -594,13 +605,36 @@ impl App {
 
     fn toggle_pause(&self) {
         let p = !self.shared.paused.load(Ordering::SeqCst);
-        self.shared.paused.store(p, Ordering::SeqCst);
+        self.shared.set_paused(p);
+    }
+
+    /// 0 paused, 1 listening, 2 hands-free.
+    fn listen_mode(&self) -> u8 {
+        if self.shared.paused.load(Ordering::SeqCst) {
+            0
+        } else if self.shared.hands_free() {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn set_listen_mode(&mut self, m: u8) {
+        match m {
+            0 => self.shared.set_paused(true),
+            2 => self.shared.set_hands_free(true),
+            _ => {
+                self.shared.set_hands_free(false);
+                self.shared.set_paused(false);
+            }
+        }
+        self.settings.listen = self.listen_mode();
     }
 
     /// Apply edited settings right away (no Apply button).
     fn apply(&mut self, new: Settings) {
         let before = self.settings.clone();
-        let new = Settings { pos: before.pos, compact: before.compact, ..new };
+        let new = Settings { pos: before.pos, compact: before.compact, listen: before.listen, ..new };
         if new == before {
             return;
         }
@@ -932,7 +966,7 @@ impl App {
             return Line { mood: Mood::Problem, text: "Voice is off".into(), sub: short(e, 70) };
         }
         if paused {
-            return Line { mood: Mood::Paused, text: "Paused".into(), sub: format!("click the character or press {}", onboard::hotkey_label()) };
+            return Line { mood: Mood::Paused, text: "Paused".into(), sub: "nothing I hear does anything until you resume".into() };
         }
         if self.meter.dead.load(Ordering::Relaxed) {
             return Line { mood: Mood::Problem, text: "Microphone is silent".into(), sub: "muted, or held by another app".into() };
@@ -941,7 +975,7 @@ impl App {
             return Line { mood: Mood::Thinking, text: "Starting…".into(), sub: "loading speech model".into() };
         }
         if talk == agent::TALK_FREE {
-            return Line { mood: Mood::Idle, text: "Hands-free".into(), sub: format!("just talk · double-press {key} to stop") };
+            return Line { mood: Mood::Idle, text: "Hands-free".into(), sub: if self.settings.talk_key == 0 { "just talk · everything you say is a command".into() } else { format!("just talk · double-press {key} to stop") } };
         }
         if key_only {
             return Line { mood: Mood::Idle, text: format!("Hold {key} to talk"), sub: "double-press for hands-free".into() };
@@ -1012,8 +1046,8 @@ impl App {
         match m {
             Mood::Asking => &[Act::Yes, Act::No],
             Mood::Working => &[Act::Stop],
-            Mood::Idle | Mood::Done => &[Act::Pause],
-            Mood::Paused => &[Act::Resume],
+            // Pause / listen / hands-free is the switch (window) or the microphone (pill).
+            Mood::Idle | Mood::Done | Mood::Paused => &[],
             _ => &[],
         }
     }
@@ -1025,7 +1059,6 @@ impl App {
                 self.ask = None;
             }
             Act::Stop => agent::stop_current(),
-            Act::Pause | Act::Resume => self.toggle_pause(),
         }
     }
 
@@ -1114,11 +1147,9 @@ impl App {
         let sub_font = ui::body(13.0);
         let main_w = ui.painter().layout_no_wrap(line.text.clone(), main_font.clone(), ink).size().x;
         let sub_w = if line.sub.is_empty() { 0.0 } else { 10.0 + ui.painter().layout_no_wrap(line.sub.clone(), sub_font.clone(), ink).size().x };
-        // Pause/resume is the microphone button here, not a text button.
-        let acts: Vec<Act> = Self::actions(line.mood).iter().copied().filter(|a| !matches!(a, Act::Pause | Act::Resume)).collect();
-        let acts = acts.as_slice();
+        let acts = Self::actions(line.mood);
         let acts_w: f32 = acts.iter().map(|a| ui::button_w(ui, a.label()) + 6.0).sum();
-        let chrome = 12.0 + 34.0 + 10.0 + 12.0 + 30.0 + 30.0;
+        let chrome = 12.0 + 34.0 + 10.0 + 12.0 + 30.0 + 30.0 + 30.0;
         let want = (chrome + main_w + sub_w + acts_w).clamp(PILL_MIN, PILL_MAX);
         let w = motion::animate_from(&ctx, kid("pill-w"), PILL_H, want, Feel { stiffness: 260.0, damping: 24.0 });
         self.fit_window(&ctx, w, want);
@@ -1186,8 +1217,25 @@ impl App {
             self.toggle_pause();
         }
 
-        // Actions, right to left before the microphone and expand slots.
-        let mut x = pill.right() - 12.0 - 60.0;
+        // Hands-free: always there; on, every sentence is a command.
+        let free = self.shared.hands_free() && !paused;
+        let hc = Rect::from_center_size(Pos2::new(pill.right() - 84.0, pill.center().y), Vec2::splat(28.0));
+        let hcr = ui.interact(hc, kid("pill-free"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hcr = hcr.on_hover_text(if free { "Hands-free is on: everything you say is a command. Click to turn off." } else { "Hands-free: every sentence is a command, no wake word or key" });
+        let (hh, hp) = ui::hover_press(&ctx, kid("pill-free-hp"), &hcr);
+        if free {
+            p.circle_filled(hc.center(), 13.0 * (1.0 - 0.08 * hp), t.teal);
+        } else if hh > 0.01 {
+            p.circle_filled(hc.center(), 13.0 * (1.0 - 0.08 * hp), ui::alpha(ink, 0.08 * hh));
+        }
+        let hcol = if free { t.ink } else { ui::alpha(ink, 0.45 + 0.45 * hh) };
+        ui::waves(&p, hc.center(), 14.0, hcol);
+        if hcr.clicked() {
+            self.set_listen_mode(if free { 1 } else { 2 });
+        }
+
+        // Actions, right to left before the hands-free, microphone and expand slots.
+        let mut x = pill.right() - 12.0 - 90.0;
         let mut chosen = None;
         for (i, a) in acts.iter().enumerate().rev() {
             let bw = ui::button_w(ui, a.label());
@@ -1377,7 +1425,7 @@ impl App {
             let lh = cap_font.size * 1.12;
             let rows = painter.layout(line.text.clone(), cap_font.clone(), ink, text_w).rows.len().clamp(1, 3);
             let sub_h = if line.sub.is_empty() { 0.0 } else { 28.0 };
-            let acts_h = if acts.is_empty() { 0.0 } else { 54.0 };
+            let acts_h = 54.0; // the listening switch is always on this row
             let bottom = field.bottom() - 30.0;
             let cap_top = bottom - acts_h - sub_h - rows as f32 * lh;
             let a = k * k;
@@ -1428,6 +1476,15 @@ impl App {
                     chosen = Some(*act);
                 }
             }
+            // Listening switch: always there (Paused · Listening · Hands-free).
+            if a > 0.05 {
+                let mut m = self.listen_mode();
+                let y = bottom - 36.0;
+                let (_, changed) = ui::switch_at(ui, Pos2::new(x, y + y_shift), &mut m, &LISTEN_MODES, ink, &t, "field-listen", a);
+                if changed {
+                    self.set_listen_mode(m);
+                }
+            }
         }
         if k < 0.99 {
             // The band: one line, the status word and the caption, actions beside the character.
@@ -1447,6 +1504,14 @@ impl App {
                     chosen = Some(*act);
                 }
             }
+            // Listening switch, left of the actions.
+            let mut m = self.listen_mode();
+            let sw = ui::switch_w(ui, &LISTEN_MODES);
+            let (_, changed) = ui::switch_at(ui, Pos2::new(x - sw, cy - 16.0), &mut m, &LISTEN_MODES, ink, &t, "band-listen", a);
+            if changed {
+                self.set_listen_mode(m);
+            }
+            x -= sw + 8.0;
             let tl = st.right() + 16.0;
             let clip = Rect::from_min_max(Pos2::new(tl, field.top() + TOP_H), Pos2::new(x - 8.0, field.bottom()));
             draw_line(&fp.with_clip_rect(clip), &line, Pos2::new(tl + shake, cy + 8.0 * (1.0 - k_in)), a * k_in.clamp(0.0, 1.0), &ui::semi(17.0), &ui::body(14.0), clip.width(), ink, sub_col);
@@ -2125,8 +2190,6 @@ enum Act {
     Yes,
     No,
     Stop,
-    Pause,
-    Resume,
 }
 
 impl Act {
@@ -2135,8 +2198,6 @@ impl Act {
             Act::Yes => "Yes",
             Act::No => "No",
             Act::Stop => "Stop",
-            Act::Pause => "Pause listening",
-            Act::Resume => "Resume listening",
         }
     }
 }
@@ -2272,6 +2333,11 @@ impl eframe::App for App {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump(ctx);
+        // Keep the listening mode (changed by buttons, hotkey or talk key) for the next start.
+        let lm = self.listen_mode();
+        if self.settings.listen != lm {
+            self.settings.listen = lm;
+        }
         // `--run "command"`: do it once at start, as if typed.
         if let Some(cmd) = RUN_ARG.lock().unwrap().take() {
             self.input = cmd;
@@ -2432,6 +2498,8 @@ fn small_icon_px() -> u32 {
 }
 
 /// `bungeejump --window` starts with the full window instead of the bar.
+const LISTEN_MODES: [&str; 3] = ["Paused", "Listening", "Hands-free"];
+
 /// `--run <command words…>`: a command to carry out once the app starts.
 static RUN_ARG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
