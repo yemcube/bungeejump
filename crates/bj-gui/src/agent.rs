@@ -3,7 +3,9 @@
 //! - the voice thread owns the microphone + Whisper and turns speech into requests.
 //! They talk to the window through `Event`s and shared state.
 
+use crate::diary;
 use bj_brain::Planner;
+use serde_json::json;
 use bj_exec::{Mode, Outcome};
 use bj_platform::{Platform, WindowInfo};
 use bj_voice::{Check, Heard, ListenOptions, Listener, VadConfig, WakeMode};
@@ -71,6 +73,8 @@ pub enum Event {
     Info(String),
     /// A request finished: token usage may have changed.
     UsageChanged,
+    /// The user said the last request went wrong ("that's wrong").
+    Flagged { id: u64 },
 }
 
 /// How requests are carried out (changeable in Settings).
@@ -155,6 +159,10 @@ pub struct Shared {
     /// A key picked in Settings ("press a key"), for the window to collect.
     pub captured: Mutex<Option<u32>>,
     pub follow: Mutex<Option<FollowUp>>,
+    /// The last finished request (id, what was asked), for "that's wrong".
+    pub last_done: Mutex<Option<(u64, String)>>,
+    /// After "that's wrong": the next sentence says what went wrong (request id, until).
+    pub note_for: Mutex<Option<(u64, Instant)>>,
 }
 
 impl Shared {
@@ -228,7 +236,10 @@ impl Shared {
         hold_takeover(true);
         self.send(Event::Ask { kind, text: text.to_string() });
         self.say(spoken);
-        let yes = rx.recv_timeout(wait).unwrap_or(false);
+        diary::write("ask", json!({ "kind": format!("{kind:?}"), "text": text }));
+        let got = rx.recv_timeout(wait);
+        diary::write("answer", json!({ "yes": got.as_ref().ok(), "timed_out": got.is_err() }));
+        let yes = got.unwrap_or(false);
         self.pending.lock().unwrap().take();
         hold_takeover(false);
         self.send(Event::AskDone);
@@ -299,6 +310,7 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                 std::thread::sleep(Duration::from_secs(45));
             });
             for job in jobs {
+                diary::write("run", json!({ "id": job.id, "intent": job.intent, "verify_first": job.verify.is_some() }));
                 let planner: Option<Arc<dyn Planner>> = shared.planner.lock().unwrap().clone();
                 shared.busy.store(true, Ordering::SeqCst);
                 shared.send(Event::Started { id: job.id });
@@ -389,6 +401,11 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                     }
                 };
                 shared.busy.store(false, Ordering::SeqCst);
+                diary::write(
+                    "result",
+                    json!({ "id": job.id, "ok": ok, "outcome": outcome, "route": route, "ms": ms, "trace": bj_exec::last_trace().map(|p| p.display().to_string()) }),
+                );
+                *shared.last_done.lock().unwrap() = Some((job.id, job.intent.clone()));
                 shared.send(Event::Finished { id: job.id, outcome, ok, route, ms });
                 shared.send(Event::UsageChanged);
             }
@@ -479,6 +496,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     continue 'mic;
                 }
                 Err(e) => {
+                    diary::write("voice", json!({ "what": "could not start", "error": format!("{e:#}") }));
                     shared.send(Event::VoiceError(format!("{e:#}")));
                     return;
                 }
@@ -493,6 +511,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     drop(listener);
                     crashes.retain(|t| t.elapsed() < Duration::from_secs(300));
                     crashes.push(Instant::now());
+                    diary::write("voice", json!({ "what": "speech process stopped", "crashes_5min": crashes.len() }));
                     if crashes.len() >= 3 {
                         shared.send(Event::VoiceError("Speech recognition keeps stopping. See the log (Settings > About) and restart bungeejump.".into()));
                         return;
@@ -502,6 +521,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     continue 'mic;
                 }
                 if listener.lost.load(Ordering::SeqCst) {
+                    diary::write("voice", json!({ "what": "microphone lost" }));
                     shared.send(Event::Info("The microphone went away (unplugged?). Waiting for it to come back…".into()));
                     reconnecting = true;
                     drop(listener);
@@ -542,6 +562,21 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 };
                 eprintln!("[voice] sentence: {kind}, {} words, sure {:.2}, ready {} ms after speech", t.text.split_whitespace().count(), t.conf, t.latency.as_millis());
                 let s = simple(&t.text);
+                // Spoken while the talk key was held (or hands-free is on): a command, even when
+                // paused and without the wake word.
+                let end = Instant::now().checked_sub(t.latency).unwrap_or_else(Instant::now);
+                let start = end.checked_sub(Duration::from_millis(t.audio_ms as u64)).unwrap_or(end);
+                let keyed = shared.keyed(start, end);
+                let quiet = matches!(t.heard, Heard::Other(_)) && !keyed && shared.follow_up().is_none() && !shared.asking();
+                diary::write(
+                    "heard",
+                    json!({
+                        "text": if quiet { diary::ignored_text(&t.text) } else { json!(t.text.trim()) },
+                        "kind": kind, "sure": (t.conf as f64 * 100.0).round() / 100.0, "unsure": matches!(t.check, Check::Unsure { .. }),
+                        "ready_ms": t.latency.as_millis() as u64, "audio_ms": t.audio_ms, "keyed": keyed,
+                        "paused": shared.paused.load(Ordering::SeqCst), "busy": shared.busy.load(Ordering::SeqCst),
+                    }),
+                );
                 // 1. "stop" aborts a running task, even while paused.
                 if task_running() && (STOP.contains(&s.as_str()) || s.starts_with("stop ")) {
                     stop_current();
@@ -564,11 +599,27 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
                     continue;
                 }
-                // Spoken while the talk key was held (or hands-free is on): a command, even when
-                // paused and without the wake word.
-                let end = Instant::now().checked_sub(t.latency).unwrap_or_else(Instant::now);
-                let start = end.checked_sub(Duration::from_millis(t.audio_ms as u64)).unwrap_or(end);
-                let keyed = shared.keyed(start, end);
+                // 2b. After "that's wrong": this sentence says what went wrong.
+                let pending_note = shared.note_for.lock().unwrap().take().filter(|(_, until)| Instant::now() < *until);
+                if let Some((id, _)) = pending_note {
+                    diary::write("flag_note", json!({ "id": id, "note": t.text.trim() }));
+                    shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
+                    shared.send(Event::Info("Noted. Thanks, that helps.".into()));
+                    continue;
+                }
+                // 2c. "That's wrong" / "that didn't work": mark the last request as failed.
+                if diary::is_flag(&s) {
+                    shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
+                    let last = shared.last_done.lock().unwrap().clone();
+                    if let Some((id, intent)) = last {
+                        diary::write("flag", json!({ "id": id, "intent": intent, "how": "voice" }));
+                        shared.send(Event::Flagged { id });
+                        *shared.note_for.lock().unwrap() = Some((id, Instant::now() + Duration::from_secs(20)));
+                        shared.say("Sorry about that. What went wrong?");
+                        shared.send(Event::Info("Marked as not working. What went wrong? (just say it)".into()));
+                    }
+                    continue;
+                }
                 if shared.paused.load(Ordering::SeqCst) && !keyed {
                     continue;
                 }
@@ -756,9 +807,11 @@ pub fn spawn_talk(shared: Arc<Shared>) {
                             if double {
                                 if was_free {
                                     shared.talk.store(TALK_IDLE, Ordering::SeqCst);
+                                    diary::write("talk", json!({ "what": "hands-free off" }));
                                     shared.send(Event::Info("Hands-free off".into()));
                                 } else {
                                     shared.talk.store(TALK_FREE, Ordering::SeqCst);
+                                    diary::write("talk", json!({ "what": "hands-free on" }));
                                     shared.paused.store(false, Ordering::SeqCst);
                                     shared.send(Event::Info(format!("Hands-free on · double-press {} to stop", talk::key_name(talk::key()))));
                                 }

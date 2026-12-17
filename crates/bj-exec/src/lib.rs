@@ -59,6 +59,13 @@ impl Default for Options {
     }
 }
 
+static LAST_TRACE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// The detailed trace file of the most recent run (for the app's diary).
+pub fn last_trace() -> Option<std::path::PathBuf> {
+    LAST_TRACE.lock().unwrap().clone()
+}
+
 pub struct Trace {
     t0: Instant,
     file: Option<File>,
@@ -74,6 +81,7 @@ impl Trace {
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let path = dir.join(format!("run_{ms}.jsonl"));
         let file = File::create(&path).ok();
+        *LAST_TRACE.lock().unwrap() = Some(path.clone());
         Self { t0: Instant::now(), file, path: Some(path) }
     }
     pub fn ms(&self) -> f64 {

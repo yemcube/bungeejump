@@ -119,6 +119,15 @@ Chatter must be ignored:
       the words at your screen's refresh rate).
 - [ ] Sleep / wake the PC: it keeps listening afterwards.
 
+## 7. Diary (so failures can be looked into)
+
+- [ ] Everything you do is written to `%LOCALAPPDATA%\bungeejump\diary.jsonl` (Settings > About > "Open diary"):
+      what it heard, what it ran, how it ended, questions and voice/mic trouble. Long sentences it ignored are
+      stored only as a word count.
+- [ ] When something goes wrong, say **"that's wrong"** or **"that didn't work"**: it says "What went wrong?";
+      your next sentence is saved as the note. Or hover a row in History and click "Didn't work?".
+- [ ] Settings > Doing > "Keep a diary" turns it off.
+
 ## Reporting a problem
 
 - Log: `%LOCALAPPDATA%\bungeejump\logs\bungeejump.log` (errors, crashes, memory, and one line per sentence it

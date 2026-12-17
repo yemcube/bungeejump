@@ -12,6 +12,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+mod diary;
 mod icon_art;
 mod mascot;
 mod motion;
@@ -62,6 +63,8 @@ struct Settings {
     show_targets: bool,
     /// Glow along the screen's edges while a task runs.
     aura: bool,
+    /// Keep the diary (what it heard and did, on this PC) for looking into failures.
+    diary: bool,
     /// The talk key (Windows virtual-key code; 0 off): hold to talk, double-press for hands-free.
     talk_key: u32,
     /// Only act on speech while the talk key is used.
@@ -91,6 +94,7 @@ impl Default for Settings {
             background: false,
             show_targets: true,
             aura: true,
+            diary: true,
             talk_key: bj_platform::talk::DEFAULT_KEY,
             key_only: false,
             compact: true,
@@ -123,6 +127,7 @@ impl Settings {
             background: b("background", d.background),
             show_targets: b("show_targets", d.show_targets),
             aura: b("aura", d.aura),
+            diary: b("diary", d.diary),
             talk_key: n("talk_key", d.talk_key as u64).min(255) as u32,
             key_only: b("key_only", d.key_only),
             compact: b("compact", d.compact),
@@ -141,7 +146,7 @@ impl Settings {
             "mic": self.mic, "speak": self.speak, "silence_ms": self.silence_ms, "wake": self.wake, "verify": self.verify,
             "fast_model": self.fast_model, "live_captions": self.live_captions, "takeover": self.takeover, "mode": self.mode,
             "background": self.background, "show_targets": self.show_targets, "compact": self.compact,
-            "talk_key": self.talk_key, "key_only": self.key_only, "aura": self.aura,
+            "talk_key": self.talk_key, "key_only": self.key_only, "aura": self.aura, "diary": self.diary,
             "x": self.pos.map(|p| p.0), "y": self.pos.map(|p| p.1),
             "provider": self.provider, "model": self.model, "base_url": self.base_url, "onboarded": self.onboarded,
         })
@@ -199,6 +204,8 @@ struct Item {
     detail: String,
     finished: Option<Instant>,
     created: Instant,
+    /// Marked by the user as not working ("that's wrong", or in History).
+    flagged: bool,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -424,7 +431,11 @@ impl App {
             key_only: AtomicBool::new(settings.key_only && settings.talk_key != 0),
             captured: Mutex::new(None),
             follow: Mutex::new(None),
+            last_done: Mutex::new(None),
+            note_for: Mutex::new(None),
         });
+        diary::set_enabled(settings.diary);
+        diary::write("start", serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "talk_key": settings.talk_key, "key_only": settings.key_only, "wake_word": settings.wake }));
         shared.set_provider(settings.provider_cfg());
         agent::set_takeover(settings.takeover);
         agent::spawn_agent(shared.clone(), jrx);
@@ -534,7 +545,9 @@ impl App {
         let id = self.shared.id();
         self.push_item(id, intent.clone(), Source::Typed, None);
         // Typed while bungeejump waits for an answer ("What should it say?"): that answer.
-        let full = match self.shared.follow.lock().unwrap().take().filter(|f| Instant::now() < f.until) {
+        let follow = self.shared.follow.lock().unwrap().take().filter(|f| Instant::now() < f.until);
+        diary::write("typed", serde_json::json!({ "id": id, "text": intent, "answer_to": follow.as_ref().map(|f| f.question.clone()) }));
+        let full = match follow {
             Some(f) => f.with_answer(&intent),
             None => intent,
         };
@@ -555,6 +568,7 @@ impl App {
             detail: String::new(),
             finished: None,
             created: Instant::now(),
+            flagged: false,
         });
         self.items.truncate(200);
     }
@@ -584,6 +598,7 @@ impl App {
             bj_platform::talk::set_key(self.settings.talk_key);
         }
         self.shared.key_only.store(self.settings.key_only && self.settings.talk_key != 0, Ordering::SeqCst);
+        diary::set_enabled(self.settings.diary);
         if self.settings.voice_key() != before.voice_key() {
             self.start_voice();
         }
@@ -714,6 +729,11 @@ impl App {
                 Event::AskDone => self.ask = None,
                 Event::Info(s) => self.toast(&s),
                 Event::UsageChanged => self.usage = None,
+                Event::Flagged { id } => {
+                    if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                        it.flagged = true;
+                    }
+                }
             }
         }
         while let Ok(c) = self.tray_rx.try_recv() {
@@ -1587,6 +1607,7 @@ impl App {
         let t = self.theme.clone();
         let ctx = ui.ctx().clone();
         let mut clear = false;
+        let mut flag: Option<(u64, String)> = None;
         ui.horizontal(|ui| {
             let n = self.items.len();
             ui::label_caps(ui, &format!("this session · {n} {}", if n == 1 { "request" } else { "requests" }), &t);
@@ -1652,10 +1673,25 @@ impl App {
                 let pulse = if it.state == ItemState::Working { 1.0 + 0.35 * (now * 6.0).sin() as f32 } else { 1.0 };
                 p.circle_filled(Pos2::new(r.left() + 24.0, r.top() + 22.0), 4.0 * pulse, ui::alpha(dot, a));
                 let tx = r.left() + 42.0 + 3.0 * h;
-                let right = p.text(Pos2::new(r.right() - 20.0, r.top() + 22.0), egui::Align2::RIGHT_CENTER, ago(it.created), ui::mono_font(11.5), ui::alpha(t.faint, a));
+                let mut right = p.text(Pos2::new(r.right() - 20.0, r.top() + 22.0), egui::Align2::RIGHT_CENTER, ago(it.created), ui::mono_font(11.5), ui::alpha(t.faint, a));
+                // "Didn't work?": mark a finished request as failed (written to the diary).
+                if it.finished.is_some() && !it.flagged && h > 0.05 {
+                    let g = p.layout_no_wrap("Didn't work?".into(), ui::body(12.0), t.red_ink);
+                    let fr = Rect::from_min_size(Pos2::new(right.left() - 14.0 - g.size().x, r.top() + 22.0 - g.size().y / 2.0), g.size()).expand(4.0);
+                    let fresp = ui.interact(fr, slot.with("flag"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let fh = motion::animate(&ctx, slot.with("fh"), if fresp.hovered() { 1.0 } else { 0.0 }, Feel::SNAPPY);
+                    if fh > 0.01 {
+                        p.rect_filled(fr, CornerRadius::same(8), ui::alpha(t.red_ink, 0.08 * fh));
+                    }
+                    p.galley(fr.min + Vec2::splat(4.0), g, ui::alpha(ui::mix(t.muted, t.red_ink, fh), a * h));
+                    if fresp.clicked() {
+                        flag = Some((it.id, it.intent.clone()));
+                    }
+                    right = fr;
+                }
                 let tc = p.with_clip_rect(Rect::from_min_max(Pos2::new(tx, r.top()), Pos2::new(right.left() - 16.0, r.bottom())));
                 tc.text(Pos2::new(tx, r.top() + 22.0), egui::Align2::LEFT_CENTER, &it.intent, ui::semi(14.5), ui::alpha(t.ink, a));
-                let mut sub = vec![word.to_string()];
+                let mut sub = vec![if it.flagged { "marked as not working".to_string() } else { word.to_string() }];
                 if it.source == Source::Voice {
                     sub.push("spoken".into());
                 }
@@ -1675,6 +1711,13 @@ impl App {
                 ctx.request_repaint();
             }
         });
+        if let Some((id, intent)) = flag {
+            diary::write("flag", serde_json::json!({ "id": id, "intent": intent, "how": "history" }));
+            if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                it.flagged = true;
+            }
+            self.toast("Marked as not working (in the diary)");
+        }
     }
 
     fn usage_page(&mut self, ui: &mut egui::Ui, fresh: bool) {
@@ -1854,6 +1897,10 @@ impl App {
                 ui::row(ui, "Outline targets", "A glowing ring shows what it is about to click", &t, |ui| {
                     ui::toggle(ui, &mut s.show_targets, &t);
                 });
+                ui::divider(ui, &t);
+                ui::row(ui, "Keep a diary", "What it heard and did, on this PC only, so failures can be looked into", &t, |ui| {
+                    ui::toggle(ui, &mut s.diary, &t);
+                });
                 #[cfg(windows)]
                 {
                     ui::divider(ui, &t);
@@ -1904,6 +1951,10 @@ impl App {
                     if ui::button(ui, "Forget what it learned", ui::Btn::Ghost, &t).clicked() {
                         let mut m = bj_exec::memory::Memory::open();
                         toast = Some(if m.clear().is_ok() { "Memory cleared" } else { "Could not clear memory" });
+                    }
+                    if ui::button(ui, "Open diary", ui::Btn::Ghost, &t).clicked() {
+                        let p = diary::path();
+                        let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "notepad.exe" }).arg(p).spawn();
                     }
                     if ui::button(ui, "Open logs folder", ui::Btn::Ghost, &t).clicked() {
                         let dir = bj_platform::data_dir();
@@ -2352,6 +2403,9 @@ fn main() -> eframe::Result {
         vb.with_inner_size(FULL).with_min_inner_size([720.0, 500.0]).with_decorations(false).with_resizable(true)
     };
     // The app places and sizes its own window (pill or full); eframe must not restore an old size.
-    let options = eframe::NativeOptions { viewport: vb, persist_window: false, ..Default::default() };
+    // Settings live in %APPDATA%\bungeejump\data\app.ron. eframe asks Windows for the folder itself;
+    // going by the APPDATA variable instead lets a test copy keep its own settings.
+    let persistence_path = std::env::var_os("APPDATA").filter(|_| cfg!(windows)).map(|d| std::path::PathBuf::from(d).join("bungeejump").join("data").join("app.ron"));
+    let options = eframe::NativeOptions { viewport: vb, persist_window: false, persistence_path, ..Default::default() };
     eframe::run_native("bungeejump", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
