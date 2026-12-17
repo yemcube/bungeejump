@@ -13,3 +13,8 @@ regex.workspace = true
 bj-platform.workspace = true
 bj-world.workspace = true
 bj-brain.workspace = true
+# Turns a drawing the planner writes as SVG into a picture for painting apps.
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+
+[dev-dependencies]
+png = "0.18"

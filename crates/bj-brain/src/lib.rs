@@ -78,7 +78,8 @@ Step verbs (the "do" field):
                                                            (then end with replan): for anything about the user or what they
                                                            show ("how many fingers?", "what am I holding?", "how do I look?")
 - {"do":"paste_svg","svg":"<svg ...>...</svg>"}            paste a complete SVG into a design app (Figma, Penpot, Illustrator,
-                                                           Inkscape), which turns it into editable layers; see rule 22
+                                                           Inkscape), which turns it into editable layers (rule 22); in a
+                                                           painting app (Paint, Photoshop...) it is pasted as a picture (rule 26)
 - {"do":"close_window"}                                   close the SCREEN's window (the window shown, not others of the app)
 - {"do":"place","where":"left"}                           move/size the SCREEN's window: left, right, top, bottom (halves),
                                                            top-left, top-right, bottom-left, bottom-right, quarter, left-third,
@@ -117,7 +118,8 @@ Final line, exactly one of:
                                                            from the SCREEN or the CAMERA photo. If the answer is not there yet,
                                                            act first (open, search, scroll, camera) and replan; answer only from
                                                            what you can see, never from memory.
-- {"fail":"reason"}                                       the intent is impossible on this screen
+- {"lookup":"<app> <how to do what>"}                     you do not know how to do it in this app: get steps from the web (rule 27)
+- {"fail":"reason"}                                       the intent is impossible on this screen (after a lookup)
 
 Rules:
 0. The INTENT may be in any language or a mix (Hindi, Kannada, Hinglish): act on what it means. Write
@@ -188,6 +190,21 @@ Rules:
     and look at the screenshot: if it is not where it belongs, move it with the X/Y fields of the design panel
     (set_value), or press shift+2 to see it. When asked to improve or redo a design, paste a better complete
     SVG and delete the old layers (select them, delete key) rather than editing shapes one by one.
+27. Not sure how to do it in this app (where a setting lives, the command name, a menu path, a shortcut), or a
+    way you tried did not work? Reply only {"lookup":"<app> <what to do>"}, e.g. {"lookup":"VS Code set default
+    terminal profile to PowerShell"}: the runtime searches the web and gives you HOW-TO steps, then do them.
+    Do not look up what you already know (that is slower); never look up the same thing twice.
+26. Drawing a picture in Paint, Paint 3D, Photoshop, GIMP, Krita, a whiteboard (a house, tree, garden, sun, car,
+    face, landscape, scene): never draw it with drag_at strokes, they come out as a jumble. Write the whole
+    scene as ONE SVG and paste_svg it: the runtime turns it into a picture and pastes it. Make it the size of
+    the empty canvas you see (e.g. 1000x600), with a white or sky background rect, and draw every object asked
+    for with real shapes and colours: a house is a filled wall rect, a triangle roof <polygon>, a door, windows;
+    a tree is a brown trunk rect and green crown circles; a garden is green grass along the bottom with flowers
+    (small circles with a yellow centre), bushes, a path. Lay it out like a children's illustration: ground
+    line at about 75% height, objects standing on it, nothing overlapping wrongly, plus a sun and clouds.
+    Click an empty canvas spot first only if the canvas does not have focus. Paint pastes it at the top-left
+    of the canvas and keeps it selected; then {"replan":...} and look. If it is wrong, ctrl+z and paste a
+    better complete SVG; do not touch it up with strokes.
 24. RECENT is the running memory of this session. The INTENT often continues it: "it", "that", "this", "them",
     "the frame", "again", "still", "also", "now make it ..." mean the thing the last requests made or changed
     (the layer pasted, the frame drawn, the tab opened). Act on that thing without asking which one. When the
@@ -321,7 +338,17 @@ pub trait Planner: Send + Sync {
     fn vision(&self) -> bool {
         true
     }
+    /// Search the web for how to do something in an app; short numbered steps.
+    fn lookup(&self, _query: &str) -> Result<String> {
+        bail!("web lookup needs the Claude provider")
+    }
 }
+
+/// System text for [`Planner::lookup`]: steps only, short, so the next plan stays small.
+pub const LOOKUP_SYSTEM: &str = "You find how to do a task in a computer app (Windows unless said otherwise). Search the web once, \
+twice at most. Reply with only the shortest exact way, at most 6 numbered lines: the setting or command name exactly as the app \
+shows it, menu path, keyboard shortcut, or settings.json key and value. Prefer the command palette or a shortcut over clicking \
+through menus. No intro, no links, no alternatives.";
 
 /// Extra system text when a screenshot is attached.
 pub const VISION_NOTE: &str = "\n\nSCREENSHOT: when the SCREEN digest lists few or no elements (games, canvases, remote desktops, \
@@ -693,7 +720,47 @@ impl AnthropicPlanner {
     }
 }
 
+impl AnthropicPlanner {
+    fn web_lookup(&self, query: &str) -> Result<String> {
+        let body = json!({
+            "model": self.model,
+            "max_tokens": 500,
+            "system": LOOKUP_SYSTEM,
+            "messages": [{"role": "user", "content": query}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 2}],
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "low"},
+        });
+        let resp = self.http
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", &self.key)
+            .header("anthropic-version", "2026-10-21")
+            .header("content-type", "application/json")
+            .timeout(Duration::from_secs(25))
+            .json(&body)
+            .send()
+            .context("lookup request")?;
+        let status = resp.status();
+        let v: Value = resp.json().context("lookup response")?;
+        if !status.is_success() {
+            bail!("lookup failed: HTTP {status}: {}", v["error"]["message"].as_str().unwrap_or(""));
+        }
+        // The answer is the text after the last search result.
+        let blocks = v["content"].as_array().cloned().unwrap_or_default();
+        let last_result = blocks.iter().rposition(|b| b["type"] == "web_search_tool_result").map(|i| i + 1).unwrap_or(0);
+        let text: String = blocks[last_result..].iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            bail!("the web search found nothing usable");
+        }
+        Ok(text)
+    }
+}
+
 impl Planner for AnthropicPlanner {
+    fn lookup(&self, query: &str) -> Result<String> {
+        self.web_lookup(query)
+    }
     fn plan(&self, req: &PlanRequest, tx: Sender<PlanEvent>) {
         match self.run(req, &tx) {
             Ok(s) => {

@@ -146,6 +146,12 @@ Chatter must be ignored:
 - [ ] Running memory: in Figma, "add a status bar to frame 4", then "align that to the top", then "make it white":
       each one works on the status bar without naming it again. If something did not happen, just say "it still
       hasn't moved": it tries again another way and looks at the canvas before saying it is done.
+- [ ] Paint: "draw a house, tree and garden" pastes one finished picture (sky, sun, house with roof, door and
+      windows, tree, grass with flowers) in a few seconds instead of scribbling strokes; your clipboard is kept.
+- [ ] "Put the paint canvas to fullscreen" maximizes Paint (words naming the window in front work).
+- [ ] Something it may not know ("in Paint turn on gridlines", "in VS Code set the default terminal to PowerShell"):
+      if unsure it shows "Looking up how to …", searches the web once, then does it. Asking again is instant
+      (answers are kept in howto.jsonl for 60 days).
 - [ ] Figma's X/Y/W/H boxes: "set its width to 300" changes the layer (the value is typed and Enter pressed).
 - [ ] "Remove everything except the circle" in Figma deletes without asking "Should I key delete?" each time;
       anywhere else, a question it already asked in the same request is not asked again.

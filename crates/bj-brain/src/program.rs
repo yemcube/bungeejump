@@ -78,6 +78,8 @@ pub enum Final {
     Fail(String),
     /// The intent was a question; this is the short answer to say to the user.
     Answer(String),
+    /// The planner does not know how: search the web for this and give it the how-to.
+    Lookup(String),
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +130,7 @@ fn parse_value(v: &Value, raw: &str) -> Result<Line> {
             return Ok(Line::Remember(r.trim().to_string()));
         }
     }
-    for (k, f) in [("replan", Final::Replan as fn(String) -> Final), ("ask", Final::Ask), ("fail", Final::Fail), ("answer", Final::Answer)] {
+    for (k, f) in [("replan", Final::Replan as fn(String) -> Final), ("ask", Final::Ask), ("fail", Final::Fail), ("answer", Final::Answer), ("lookup", Final::Lookup)] {
         if let Some(x) = o.get(k) {
             let s = x.as_str().map(String::from).unwrap_or_else(|| x.to_string());
             return Ok(Line::Final(f(s)));
@@ -263,6 +265,7 @@ mod tests {
         let p = |s: &str| parse_line(s).into_iter().map(|r| r.unwrap()).collect::<Vec<_>>();
         assert!(matches!(p(r#"{"do":"press","target":"e3","then":{"gone":"e3"}}"#)[0], Line::Step(_)));
         assert!(matches!(p(r#"{"done":{}}"#)[0], Line::Final(Final::Done(None))));
+        assert!(matches!(&p(r#"{"lookup":"vs code default terminal powershell"}"#)[0], Line::Final(Final::Lookup(q)) if q.starts_with("vs code")));
         match &p(r#"{"do":"toggle","target":"e7","state":true,"then":{"wait":300}}"#)[0] {
             Line::Step(s) => assert!(s.then.is_none() && s.settle_ms == 300),
             _ => panic!("step with a malformed expectation must be kept"),

@@ -8,6 +8,8 @@
 
 pub mod knowledge;
 pub mod memory;
+pub mod draw;
+pub mod howto;
 pub mod recent;
 pub mod reflex;
 pub mod usage;
@@ -1054,7 +1056,13 @@ impl<'a> Executor<'a> {
                 if std::fs::write(&file, svg).is_ok() {
                     self.last_svg_file = Some(file);
                 }
-                self.p.paste_anywhere(svg)?;
+                if draw::takes_svg(&fg_info.process, &fg_info.title) {
+                    self.p.paste_anywhere(svg)?;
+                } else {
+                    // A painting app: paste it as a picture.
+                    let (px, w, h) = draw::render_svg(svg, 2400)?;
+                    self.p.paste_image(&px, w, h)?;
+                }
                 // The app turns the SVG into layers after the paste; give it a moment before the next look.
                 std::thread::sleep(Duration::from_millis(500));
                 self.pointer_unchecked = true;
@@ -1627,7 +1635,24 @@ impl<'a> Executor<'a> {
                 }
                 Reflex::Place { app, place } => {
                     let w = match app {
-                        Some(a) => self.p.app_windows(a)?.into_iter().next().ok_or_else(|| anyhow!("no {a} window is open"))?,
+                        Some(a) => match self.p.app_windows(a)?.into_iter().next() {
+                            Some(w) => w,
+                            None => {
+                                // "put the paint canvas to fullscreen", "make the dimension full screen":
+                                // the window in front, when the words point at it rather than at another app.
+                                let front = match target.clone() {
+                                    Some(w) => w,
+                                    None => self.p.target_window()?,
+                                };
+                                let hay = format!("{} {}", front.title, front.process).to_lowercase();
+                                let parts = ["canvas", "dimension", "dimensions", "window", "screen", "page", "document", "file", "image", "picture", "drawing", "app"];
+                                let points_here = a.split_whitespace().any(|w| (w.len() >= 3 && hay.contains(w)) || parts.contains(&w));
+                                if !points_here {
+                                    bail!("{NEED_AI}no {a} window is open");
+                                }
+                                front
+                            }
+                        },
                         None => match target.clone() {
                             Some(w) => w,
                             None => self.p.target_window()?,
@@ -1747,6 +1772,7 @@ impl<'a> Executor<'a> {
         let mut progress: Vec<String> = vec![];
         let mut think = false;
         let mut noop_rounds = 0u32;
+        let mut lookups = 0u32;
         self.confirmed_any = false;
         let app = target.process.clone();
         // Exact-match program cache: replay what worked for this very intent, verified step by step.
@@ -2176,6 +2202,25 @@ impl<'a> Executor<'a> {
                     self.emit(RunEvent::Say(a));
                     self.trace.ev("done", json!({ "calls": call + 1, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0 }));
                     return Ok(Outcome::Done);
+                }
+                Some(Final::Lookup(q)) => {
+                    lookups += 1;
+                    if lookups > 2 {
+                        progress.push("NOTE: no more lookups; act on what you have or fail.".into());
+                        continue;
+                    }
+                    self.emit(RunEvent::Status(format!("Looking up how to {}…", short(&q, 60))));
+                    let t = Instant::now();
+                    let r = howto::get(&q).map(Ok).unwrap_or_else(|| planner.lookup(&q).inspect(|a| howto::put(&q, a)));
+                    self.trace.ev("lookup", json!({ "query": q, "ms": t.elapsed().as_millis() as u64, "ok": r.is_ok(), "text": r.as_ref().map(|a| short(a, 400)).unwrap_or_else(|e| e.to_string()) }));
+                    budget = budget.max(call + 2);
+                    match r {
+                        Ok(a) => {
+                            self.did.push(format!("looked up “{}”", short(&q, 60)));
+                            progress.push(format!("HOW-TO (from the web) for “{q}”:\n{a}\nDo it now with steps."));
+                        }
+                        Err(e) => progress.push(format!("lookup failed ({e:#}); do it from what you know or fail.")),
+                    }
                 }
                 Some(Final::Ask(q)) => return Ok(Outcome::Asked(q)),
                 Some(Final::Fail(r)) => return Ok(Outcome::Failed(r)),

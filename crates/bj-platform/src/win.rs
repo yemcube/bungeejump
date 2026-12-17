@@ -826,6 +826,10 @@ impl Platform for WinPlatform {
         clipboard::paste_text(text, |chord| self.inject_keys(chord), move || Some(start.elapsed() >= Duration::from_millis(1100)))
     }
 
+    fn paste_image(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<()> {
+        clipboard::paste_image(rgba, w, h, |chord| self.inject_keys(chord))
+    }
+
     fn inject_keys(&mut self, chord: &str) -> Result<()> {
         let parts: Vec<String> = chord.split('+').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
         if parts.is_empty() {
@@ -1539,26 +1543,108 @@ mod clipboard {
             let _ = GlobalUnlock(g);
             SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(g.0))).map_err(|e| anyhow!("{e}"))?;
             // Keep agent text out of clipboard history, cloud clipboard and clipboard monitors.
-            for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory"), w!("CanUploadToCloudClipboard")] {
-                let fmt = RegisterClipboardFormatW(name);
-                let g = GlobalAlloc(GMEM_MOVEABLE, 4).map_err(|e| anyhow!("{e}"))?;
-                *(GlobalLock(g) as *mut u32) = 0;
-                let _ = GlobalUnlock(g);
-                let _ = SetClipboardData(fmt, Some(HANDLE(g.0)));
-            }
+            mark_private();
         }
         Ok(())
     }
 
-    pub fn paste_text(text: &str, mut keys: impl FnMut(&str) -> Result<()>, landed: impl Fn() -> Option<bool>) -> Result<()> {
+    /// Keep what bungeejump puts on the clipboard out of clipboard history and cloud clipboard.
+    unsafe fn mark_private() {
+        for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory"), w!("CanUploadToCloudClipboard")] {
+            let fmt = RegisterClipboardFormatW(name);
+            let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, 4) else { continue };
+            *(GlobalLock(g) as *mut u32) = 0;
+            let _ = GlobalUnlock(g);
+            let _ = SetClipboardData(fmt, Some(HANDLE(g.0)));
+        }
+    }
+
+    fn put_dib(rgba: &[u8], w: u32, h: u32) -> Result<()> {
+        let dib = dib(rgba, w, h);
+        unsafe {
+            EmptyClipboard().map_err(|e| anyhow!("{e}"))?;
+            let g = GlobalAlloc(GMEM_MOVEABLE, dib.len()).map_err(|e| anyhow!("{e}"))?;
+            std::ptr::copy_nonoverlapping(dib.as_ptr(), GlobalLock(g) as *mut u8, dib.len());
+            let _ = GlobalUnlock(g);
+            SetClipboardData(8 /* CF_DIB */, Some(HANDLE(g.0))).map_err(|e| anyhow!("{e}"))?;
+            mark_private();
+        }
+        Ok(())
+    }
+
+    /// RGBA pixels as a CF_DIB (24-bit, bottom-up: what every painting app reads).
+    pub fn dib(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+        let stride = ((w * 3 + 3) & !3) as usize;
+        let mut dib = Vec::with_capacity(40 + stride * h as usize);
+        for v in [40u32, w, h] {
+            dib.extend_from_slice(&v.to_le_bytes());
+        }
+        dib.extend_from_slice(&1u16.to_le_bytes()); // planes
+        dib.extend_from_slice(&24u16.to_le_bytes()); // bits
+        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib.extend_from_slice(&((stride * h as usize) as u32).to_le_bytes());
+        dib.extend_from_slice(&[0u8; 16]); // resolution, palette
+        for y in (0..h as usize).rev() {
+            let row = &rgba[y * w as usize * 4..(y + 1) * w as usize * 4];
+            let start = dib.len();
+            for px in row.chunks_exact(4) {
+                dib.extend_from_slice(&[px[2], px[1], px[0]]);
+            }
+            dib.resize(start + stride, 0);
+        }
+        dib
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn dib_is_a_bitmap() {
+        // 3x2: red, green, blue / white, black, grey. Written as a .bmp when BJ_DIB_OUT is set.
+        let px = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 128, 128, 128, 255];
+        let d = dib(&px, 3, 2);
+        assert_eq!(d.len(), 40 + 12 * 2);
+        assert_eq!(&d[40..43], &[255, 255, 255]); // bottom row first, BGR
+        assert_eq!(&d[52..55], &[0, 0, 255]); // top-left red
+        if let Ok(out) = std::env::var("BJ_DIB_OUT") {
+            let (rgba, w, h) = {
+                let f = std::env::var("BJ_DIB_RGBA").unwrap();
+                let b = std::fs::read(&f).unwrap();
+                let w = u32::from_le_bytes(b[0..4].try_into().unwrap());
+                let h = u32::from_le_bytes(b[4..8].try_into().unwrap());
+                (b[8..].to_vec(), w, h)
+            };
+            let d = dib(&rgba, w, h);
+            let mut f = b"BM".to_vec();
+            f.extend_from_slice(&(14 + d.len() as u32).to_le_bytes());
+            f.extend_from_slice(&[0; 4]);
+            f.extend_from_slice(&54u32.to_le_bytes());
+            f.extend_from_slice(&d);
+            std::fs::write(out, f).unwrap();
+        }
+    }
+
+    /// Paste a picture with ctrl+v, then put the user's clipboard back.
+    pub fn paste_image(rgba: &[u8], w: u32, h: u32, keys: impl FnMut(&str) -> Result<()>) -> Result<()> {
+        if rgba.len() != (w * h * 4) as usize {
+            bail!("bad picture size");
+        }
+        let start = std::time::Instant::now();
+        paste_with(|| put_dib(rgba, w, h), keys, move || Some(start.elapsed() >= Duration::from_millis(900)))
+            .map_err(|e| anyhow!("{}", e.to_string().replace("pasted text", "pasted picture")))
+    }
+
+    pub fn paste_text(text: &str, keys: impl FnMut(&str) -> Result<()>, landed: impl Fn() -> Option<bool>) -> Result<()> {
+        let units: Vec<u16> = text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().collect();
+        paste_with(|| put(&units), keys, landed)
+    }
+
+    fn paste_with(put_new: impl FnOnce() -> Result<()>, mut keys: impl FnMut(&str) -> Result<()>, landed: impl Fn() -> Option<bool>) -> Result<()> {
         let saved = {
             let _o = Open::new()?;
             save_all()?
         };
-        let units: Vec<u16> = text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().collect();
         {
             let _o = Open::new()?;
-            put(&units)?;
+            put_new()?;
         }
         let seq = unsafe { GetClipboardSequenceNumber() };
         keys("ctrl+v")?;

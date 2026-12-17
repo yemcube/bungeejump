@@ -341,6 +341,10 @@ pub trait Platform {
     fn paste_anywhere(&mut self, _text: &str) -> Result<()> {
         anyhow::bail!("pasting is not supported on this platform")
     }
+    /// Paste a picture (RGBA, `w` x `h`) with ctrl+v, keeping the user's clipboard.
+    fn paste_image(&mut self, _rgba: &[u8], _w: u32, _h: u32) -> Result<()> {
+        anyhow::bail!("pasting pictures is not supported on this platform")
+    }
     /// Chord such as "ctrl+shift+s", "enter", "alt+f4".
     fn inject_keys(&mut self, chord: &str) -> Result<()>;
     fn click(&mut self, x: i32, y: i32) -> Result<()>;
