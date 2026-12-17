@@ -793,3 +793,32 @@ pub fn busy_dots(ui: &egui::Ui, left_mid: Pos2, color: Color32) {
     }
     ui.ctx().request_repaint();
 }
+
+/// A keyboard keycap showing `label` (the talk key). While `listening` for a new key it
+/// breathes with a teal ring and reads "Press a key…".
+pub fn keycap(ui: &mut egui::Ui, label: &str, listening: bool, t: &Theme) -> Response {
+    let ctx = ui.ctx().clone();
+    let text = if listening { "Press a key…" } else { label };
+    let g = ui.painter().layout_no_wrap(text.to_string(), mono_font(13.0), t.ink);
+    let size = Vec2::new((g.size().x + 30.0).max(64.0), 36.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let id = resp.id;
+    let (h, pr) = hover_press(&ctx, id, &resp);
+    let l = motion::animate(&ctx, id.with("listen"), if listening { 1.0 } else { 0.0 }, Feel::SMOOTH);
+    let p = ui.painter();
+    // The key sinks when pressed: the lip under it gets thinner.
+    let lip = 4.0 - 2.5 * pr;
+    let top = Rect::from_min_size(rect.min + Vec2::new(0.0, 4.0 - lip), rect.size() - Vec2::new(0.0, 4.0));
+    if l > 0.01 {
+        let breathe = if motion::reduced(&ctx) { 0.6 } else { 0.5 + 0.5 * (ctx.input(|i| i.time) as f32 * 3.2).sin() };
+        p.rect_filled(top.expand(3.0 + 3.0 * breathe * l), CornerRadius::same(12), alpha(t.teal, (0.16 + 0.22 * breathe) * l));
+        ctx.request_repaint();
+    }
+    p.rect_filled(top.translate(Vec2::new(0.0, lip)), CornerRadius::same(9), mix(t.line2, t.faint, 0.35));
+    p.rect(top, CornerRadius::same(9), mix(t.sheet, t.ground, h * 0.6), Stroke::new(1.0, mix(mix(t.line2, t.faint, h), t.teal_ink, l)), egui::StrokeKind::Inside);
+    // A soft highlight on the top edge, like light on a real key.
+    p.line_segment([top.left_top() + Vec2::new(8.0, 1.5), top.right_top() + Vec2::new(-8.0, 1.5)], Stroke::new(1.0, alpha(Color32::WHITE, 0.8)));
+    p.text(top.center(), egui::Align2::CENTER_CENTER, text, mono_font(13.0), mix(t.ink, t.teal_ink, l));
+    resp
+}

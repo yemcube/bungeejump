@@ -51,6 +51,9 @@ Simple (no AI, should feel instant):
 With the AI:
 - [ ] "in Notepad type hello world"
 - [ ] "draft an email to Ravi about Friday's meeting": text written, compose window open, **not sent**
+- [ ] "draft an email" (nothing else): an **empty** compose opens and it asks "What should it say?". The pill
+      shows the question with a 30 s countdown. Answer without the wake word ("tell Ravi the meeting moved to
+      Monday"): the open draft gets filled in, not sent. Typing the answer works too. "never mind" drops it.
 - [ ] "in Calculator compute 125 into 8"
 - [ ] "turn on dark mode" (Settings app)
 - [ ] "play some game": picks a game you have and says which
@@ -58,6 +61,26 @@ With the AI:
 Chatter must be ignored:
 - [ ] Talk normally ("I was telling my friend about the movie…"): nothing happens.
 - [ ] Wake word on (Settings): only "Bungee, …" sentences act.
+
+## 3b. Talk key (default: Caps Lock)
+
+- [ ] Hold Caps Lock, say "open Notepad", let go: it runs, no wake word needed. The pill says "Listening…"
+      while you hold it. Caps Lock itself does not toggle (Shift+Caps Lock still does).
+- [ ] Hold it while paused: still works for that sentence.
+- [ ] Double-press quickly: "Hands-free on". Every sentence is a command now; double-press again to stop.
+- [ ] Settings > Listening > Talk key: click the key cap, press Right Alt (or F8…): it changes right away.
+      Esc while it says "Press a key…" cancels. "Turn off" disables it.
+- [ ] "Only listen with the key" on: normal talking and even "Bungee, …" are ignored unless you hold the key
+      or hands-free is on.
+
+## 3c. On-screen glow
+
+- [ ] While it works, a soft teal/blue light runs along your screen's edges; it fades when the task ends.
+      Settings > Doing > "Glow while working" turns it off.
+- [ ] Before each click a glowing ring lands on the target with a small bounce and a dark label above it; on
+      the next step the ring flies over to the next target.
+- [ ] Windows "Animation effects" off (Settings > Accessibility > Visual effects): things only fade, nothing moves.
+- [ ] Screenshots (Win+Shift+S) do not show the glow.
 
 ## 4. Stopping and safety
 

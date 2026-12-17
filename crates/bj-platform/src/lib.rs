@@ -47,6 +47,58 @@ pub mod kill {
     pub use none::*;
 }
 
+#[cfg(windows)]
+mod glow;
+
+/// The glow along the screen's edges while a task runs (Windows; elsewhere nothing yet).
+pub mod overlay {
+    /// Ring the element at `rect` for at least `ms` (what `Platform::highlight` does on Windows).
+    pub fn target(rect: crate::Rect, label: &str, ms: u64) {
+        #[cfg(windows)]
+        crate::glow::target(rect, label.to_string(), ms);
+        #[cfg(not(windows))]
+        let _ = (rect, label, ms);
+    }
+    pub fn working(on: bool) {
+        #[cfg(windows)]
+        crate::glow::working(on);
+        #[cfg(not(windows))]
+        let _ = on;
+    }
+}
+
+/// The talk key: hold to talk, double-press for hands-free (Windows; elsewhere not yet).
+pub mod talk {
+    #[cfg(windows)]
+    pub use crate::win::talk::*;
+
+    #[cfg(not(windows))]
+    mod none {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub enum TalkEvent {
+            Down,
+            Up,
+            Captured(u32),
+        }
+        pub fn set_key(_vk: u32) {}
+        pub fn key() -> u32 {
+            0
+        }
+        pub fn subscribe(_tx: std::sync::mpsc::Sender<TalkEvent>) {}
+        pub fn capture() {}
+        pub fn cancel_capture() {}
+        pub fn supported() -> bool {
+            false
+        }
+        pub fn key_name(_vk: u32) -> String {
+            String::new()
+        }
+        pub const DEFAULT_KEY: u32 = 0;
+    }
+    #[cfg(not(windows))]
+    pub use none::*;
+}
+
 /// The platform backend for this OS.
 pub fn native() -> Result<Box<dyn Platform>> {
     #[cfg(windows)]

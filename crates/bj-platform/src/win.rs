@@ -1085,7 +1085,7 @@ impl Platform for WinPlatform {
     }
 
     fn highlight(&mut self, rect: Rect, label: &str, ms: u64) {
-        highlight::show(rect, label.to_string(), ms);
+        crate::glow::target(rect, label.to_string(), ms);
     }
 
     fn set_background(&mut self, on: bool) {
@@ -1505,6 +1505,15 @@ pub mod kill {
     }
 
     unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code == HC_ACTION as i32 {
+            let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let m = wparam.0 as u32;
+            let physical = k.dwExtraInfo != INJECT_TAG && (k.flags.0 & LLKHF_INJECTED.0) == 0;
+            // The talk key (hold to talk, double-press for hands-free) is bungeejump's, not the app's.
+            if physical && super::talk::on_key(k.vkCode, matches!(m, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+                return LRESULT(1);
+            }
+        }
         if code == HC_ACTION as i32 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
             let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let ours = k.dwExtraInfo == INJECT_TAG;
@@ -1618,6 +1627,168 @@ pub mod kill {
     }
 }
 
+pub mod talk {
+    //! The talk key: a key the user picks (Caps Lock by default) that bungeejump takes over. Holding
+    //! it listens, a double press turns hands-free listening on or off. Watched by the kill-switch
+    //! keyboard hook; the key's own action (caps, AltGr menus...) is swallowed while it is the talk key.
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::Mutex;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum TalkEvent {
+        Down,
+        Up,
+        /// The key pressed while capturing (see [`capture`]); 0 when Esc cancelled it.
+        Captured(u32),
+    }
+
+    static KEY: AtomicU32 = AtomicU32::new(0);
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    static CAPTURE: AtomicBool = AtomicBool::new(false);
+    /// The key captured last: its key-up is swallowed too.
+    static SWALLOW_UP: AtomicU32 = AtomicU32::new(0);
+    static SUBS: Mutex<Vec<Sender<TalkEvent>>> = Mutex::new(Vec::new());
+
+    fn emit(e: TalkEvent) {
+        SUBS.lock().unwrap().retain(|tx| tx.send(e).is_ok());
+    }
+
+    /// Called by the keyboard hook for every physical key event. True: swallow it.
+    pub(super) fn on_key(vk: u32, down: bool) -> bool {
+        if CAPTURE.load(Ordering::SeqCst) && down {
+            CAPTURE.store(false, Ordering::SeqCst);
+            let v = if vk == VK_ESCAPE.0 as u32 { 0 } else { vk };
+            SWALLOW_UP.store(vk, Ordering::SeqCst);
+            emit(TalkEvent::Captured(v));
+            return true;
+        }
+        if !down && SWALLOW_UP.load(Ordering::SeqCst) == vk {
+            SWALLOW_UP.store(0, Ordering::SeqCst);
+            return true;
+        }
+        let key = KEY.load(Ordering::SeqCst);
+        if key == 0 || vk != key {
+            return false;
+        }
+        // Shift+Caps Lock still toggles caps.
+        if vk == VK_CAPITAL.0 as u32 && !DOWN.load(Ordering::SeqCst) && unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0 {
+            return false;
+        }
+        // Key repeat sends more key-downs while held: report the change only.
+        if DOWN.swap(down, Ordering::SeqCst) != down {
+            emit(if down { TalkEvent::Down } else { TalkEvent::Up });
+        }
+        true
+    }
+
+    /// Use this key (a Windows virtual-key code; 0 turns the talk key off).
+    pub fn set_key(vk: u32) {
+        KEY.store(vk, Ordering::SeqCst);
+        if DOWN.swap(false, Ordering::SeqCst) {
+            emit(TalkEvent::Up);
+        }
+        if vk != 0 {
+            super::kill::install();
+        }
+    }
+
+    pub fn key() -> u32 {
+        KEY.load(Ordering::SeqCst)
+    }
+
+    pub fn subscribe(tx: Sender<TalkEvent>) {
+        SUBS.lock().unwrap().push(tx);
+    }
+
+    /// Report the next key pressed as [`TalkEvent::Captured`] (and keep it from the app).
+    pub fn capture() {
+        super::kill::install();
+        CAPTURE.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancel_capture() {
+        CAPTURE.store(false, Ordering::SeqCst);
+    }
+
+    pub fn supported() -> bool {
+        true
+    }
+
+    /// The key's name as printed on the keyboard ("Caps Lock", "Right Alt", "F8").
+    pub fn key_name(vk: u32) -> String {
+        let fixed = match VIRTUAL_KEY(vk as u16) {
+            VK_CAPITAL => "Caps Lock",
+            VK_RMENU => "Right Alt",
+            VK_LMENU => "Left Alt",
+            VK_RCONTROL => "Right Ctrl",
+            VK_LCONTROL => "Left Ctrl",
+            VK_RSHIFT => "Right Shift",
+            VK_LSHIFT => "Left Shift",
+            VK_RWIN => "Right Windows",
+            VK_LWIN => "Windows",
+            VK_APPS => "Menu",
+            VK_SCROLL => "Scroll Lock",
+            VK_PAUSE => "Pause",
+            VK_INSERT => "Insert",
+            VK_SPACE => "Space",
+            VK_TAB => "Tab",
+            VK_BACK => "Backspace",
+            VK_RETURN => "Enter",
+            VK_XBUTTON1 => "Mouse 4",
+            _ => "",
+        };
+        if !fixed.is_empty() {
+            return fixed.into();
+        }
+        if (VK_F1.0 as u32..=VK_F24.0 as u32).contains(&vk) {
+            return format!("F{}", vk - VK_F1.0 as u32 + 1);
+        }
+        unsafe {
+            let sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+            let mut buf = [0u16; 64];
+            let n = GetKeyNameTextW((sc << 16) as i32, &mut buf);
+            if n > 0 {
+                return String::from_utf16_lossy(&buf[..n as usize]);
+            }
+        }
+        format!("Key {vk}")
+    }
+
+    /// Caps Lock: the default talk key.
+    pub const DEFAULT_KEY: u32 = 0x14;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn talk_key_reports_presses_and_captures() {
+            KEY.store(VK_F8.0 as u32, Ordering::SeqCst);
+            let (tx, rx) = std::sync::mpsc::channel();
+            subscribe(tx);
+            let f8 = VK_F8.0 as u32;
+            // Key repeat: one Down for many key-downs; the key never reaches the app.
+            assert!(on_key(f8, true));
+            assert!(on_key(f8, true));
+            assert!(on_key(f8, false));
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![TalkEvent::Down, TalkEvent::Up]);
+            // Other keys pass through.
+            assert!(!on_key(0x41, true));
+            assert!(!on_key(0x41, false));
+            // Picking a new key: the next key is reported and kept from the app, down and up.
+            CAPTURE.store(true, Ordering::SeqCst);
+            assert!(on_key(VK_RMENU.0 as u32, true));
+            assert!(on_key(VK_RMENU.0 as u32, false));
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![TalkEvent::Captured(VK_RMENU.0 as u32)]);
+            assert_eq!(key_name(VK_RMENU.0 as u32), "Right Alt");
+            assert_eq!(key_name(VK_F8.0 as u32), "F8");
+            KEY.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
 mod audio {
     //! Default render endpoint volume through Core Audio (no key presses, exact levels).
     use anyhow::{anyhow, Result};
@@ -1662,118 +1833,6 @@ fn caption_point(h: HWND) -> Option<(i32, i32)> {
             }
         }
         None
-    }
-}
-
-mod highlight {
-    //! A click-through outline around an element, with a label: what bungeejump is about to click
-    //! (or, in Guide mode, what the user should click).
-    use super::Rect;
-    use std::sync::Once;
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::*;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::*;
-
-    const KEY: COLORREF = COLORREF(0x00FF00FF); // magenta = transparent
-    const TEAL: COLORREF = COLORREF(0x00BFD42D); // BGR of (45, 212, 191)
-    const LABEL_H: i32 = 26;
-    static REGISTER: Once = Once::new();
-
-    struct Data {
-        label: Vec<u16>,
-    }
-
-    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        match msg {
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(h, &mut ps);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(h, &mut rc);
-                let key = CreateSolidBrush(KEY);
-                FillRect(dc, &rc, key);
-                let _ = DeleteObject(key.into());
-                let teal = CreateSolidBrush(TEAL);
-                // Border (3 px) around the element area below the label strip.
-                let body = RECT { left: rc.left, top: rc.top + LABEL_H, right: rc.right, bottom: rc.bottom };
-                for i in 0..3 {
-                    let r = RECT { left: body.left + i, top: body.top + i, right: body.right - i, bottom: body.bottom - i };
-                    FrameRect(dc, &r, teal);
-                }
-                let d = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Data;
-                if !d.is_null() && !(*d).label.is_empty() {
-                    let mut text = (*d).label.clone();
-                    let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                    let font = CreateFontW(-15, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
-                    let old = SelectObject(dc, font.into());
-                    DrawTextW(dc, &mut text, &mut tr, DT_CALCRECT | DT_SINGLELINE);
-                    let lw = (tr.right - tr.left + 16).min(rc.right - rc.left).max(40);
-                    let strip = RECT { left: rc.left, top: rc.top, right: rc.left + lw, bottom: rc.top + LABEL_H - 2 };
-                    FillRect(dc, &strip, teal);
-                    SetBkMode(dc, TRANSPARENT);
-                    SetTextColor(dc, COLORREF(0x00000000));
-                    let mut tr = RECT { left: strip.left + 8, top: strip.top, right: strip.right - 4, bottom: strip.bottom };
-                    DrawTextW(dc, &mut text, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-                    SelectObject(dc, old);
-                    let _ = DeleteObject(font.into());
-                }
-                let _ = DeleteObject(teal.into());
-                let _ = EndPaint(h, &ps);
-                LRESULT(0)
-            }
-            WM_TIMER => {
-                let _ = DestroyWindow(h);
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                let d = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Data;
-                if !d.is_null() {
-                    SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(d));
-                }
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(h, msg, wp, lp),
-        }
-    }
-
-    pub fn show(rect: Rect, label: String, ms: u64) {
-        if rect.is_empty() || std::env::var("BJ_NO_HIGHLIGHT").is_ok() {
-            return;
-        }
-        std::thread::spawn(move || unsafe {
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-            REGISTER.call_once(|| {
-                let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst.into(), lpszClassName: w!("bjHighlight"), ..Default::default() };
-                RegisterClassW(&wc);
-            });
-            let pad = 4;
-            let (x, y) = (rect.left - pad, rect.top - pad - LABEL_H);
-            let (w, h) = (rect.right - rect.left + 2 * pad, rect.bottom - rect.top + 2 * pad + LABEL_H);
-            let Ok(hwnd) = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                w!("bjHighlight"),
-                PCWSTR::null(),
-                WS_POPUP,
-                x, y, w.max(24), h.max(24),
-                None, None, Some(hinst.into()), None,
-            ) else {
-                return;
-            };
-            let data = Box::new(Data { label: label.encode_utf16().collect() });
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize);
-            let _ = SetLayeredWindowAttributes(hwnd, KEY, 0, LWA_COLORKEY);
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetTimer(Some(hwnd), 1, ms.clamp(100, 15_000) as u32, None);
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        });
     }
 }
 

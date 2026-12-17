@@ -8,7 +8,7 @@ use bj_exec::{Mode, Outcome};
 use bj_platform::{Platform, WindowInfo};
 use bj_voice::{Check, Heard, ListenOptions, Listener, VadConfig, WakeMode};
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -80,6 +80,54 @@ pub struct RunCfg {
     pub background: bool,
     pub show_targets: bool,
     pub verify: Verify,
+    /// Glow along the screen's edges while a task runs.
+    pub aura: bool,
+}
+
+/// What the talk key is doing.
+pub const TALK_IDLE: u8 = 0;
+/// Held down: listening until it is let go.
+pub const TALK_HOLD: u8 = 1;
+/// Double-pressed: listening to everything until it is double-pressed again.
+pub const TALK_FREE: u8 = 2;
+
+/// The last press of the talk key: when it went down and (once let go) up.
+#[derive(Debug, Clone, Copy)]
+pub struct TalkSpan {
+    pub down: Instant,
+    pub up: Option<Instant>,
+}
+
+/// bungeejump asked the user something ("What should it say?") and listens for the answer
+/// without the wake word.
+#[derive(Debug, Clone)]
+pub struct FollowUp {
+    pub intent: String,
+    pub question: String,
+    pub until: Instant,
+}
+
+/// Did speech from `start` to `end` happen while the talk key was held (or hands-free was on)?
+pub fn keyed(talk: u8, span: Option<TalkSpan>, start: Instant, end: Instant) -> bool {
+    if talk == TALK_FREE {
+        return true;
+    }
+    let slack = Duration::from_millis(350);
+    match span {
+        Some(TalkSpan { down, up: None }) => end + slack >= down,
+        Some(TalkSpan { down, up: Some(up) }) => end + slack >= down && start <= up + slack,
+        None => false,
+    }
+}
+
+/// How long an open question waits for a spoken or typed answer.
+pub const FOLLOW_SECS: u64 = 30;
+
+impl FollowUp {
+    /// The request to run with the user's answer.
+    pub fn with_answer(&self, answer: &str) -> String {
+        format!("{}\nYou asked: “{}” The user answered: “{}”", self.intent, self.question, answer.trim())
+    }
 }
 
 /// State shared by the window, the agent and the voice thread.
@@ -99,6 +147,14 @@ pub struct Shared {
     pub wake_now: AtomicBool,
     /// The AI planner in use (swapped live when the provider changes in the app).
     pub planner: Mutex<Option<Arc<dyn Planner>>>,
+    /// TALK_IDLE, TALK_HOLD or TALK_FREE.
+    pub talk: AtomicU8,
+    pub talk_span: Mutex<Option<TalkSpan>>,
+    /// Only act on speech while the talk key is used (no wake word, no always-on commands).
+    pub key_only: AtomicBool,
+    /// A key picked in Settings ("press a key"), for the window to collect.
+    pub captured: Mutex<Option<u32>>,
+    pub follow: Mutex<Option<FollowUp>>,
 }
 
 impl Shared {
@@ -149,6 +205,20 @@ impl Shared {
 
     pub fn asking(&self) -> bool {
         self.pending.lock().unwrap().is_some()
+    }
+
+    /// The open follow-up question, if it has not timed out.
+    pub fn follow_up(&self) -> Option<FollowUp> {
+        let mut f = self.follow.lock().unwrap();
+        if f.as_ref().is_some_and(|f| Instant::now() >= f.until) {
+            *f = None;
+        }
+        f.clone()
+    }
+
+    /// Was the talk key in use while this speech was spoken (`start`..`end`)?
+    pub fn keyed(&self, start: Instant, end: Instant) -> bool {
+        keyed(self.talk.load(Ordering::SeqCst), *self.talk_span.lock().unwrap(), start, end)
     }
 
     /// Put a yes/no question to the user (window buttons or voice) and wait for the answer.
@@ -260,6 +330,10 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                     ..Default::default()
                 };
                 let target = target_window(p.as_mut());
+                let aura = cfg.aura && cfg.mode == Mode::Act;
+                if aura {
+                    bj_platform::overlay::working(true);
+                }
                 let mut res = bj_exec::run_command(p.as_mut(), &job.intent, job.t_submit, planner.clone(), confirm, target.clone(), opts.clone());
                 // "open jim" -> "Did you mean “Gmail”?" -> yes -> open Gmail.
                 if let Ok((Outcome::Asked(q), _)) = &res {
@@ -279,6 +353,9 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                         }
                     }
                 }
+                if aura {
+                    bj_platform::overlay::working(false);
+                }
                 let ms = job.t_submit.elapsed().as_millis() as u32;
                 let (outcome, ok, route) = match res {
                     Ok((Outcome::Done, r)) => ("Done".to_string(), true, r),
@@ -292,6 +369,13 @@ pub fn spawn_agent(shared: Arc<Shared>, jobs: Receiver<Job>) {
                         (why.to_string(), false, r)
                     }
                     Ok((Outcome::Asked(q), r)) => {
+                        // Keep listening for the answer (no wake word needed); it comes back
+                        // as the same request with the answer added.
+                        *shared.follow.lock().unwrap() = Some(FollowUp {
+                            intent: job.intent.clone(),
+                            question: q.clone(),
+                            until: Instant::now() + Duration::from_secs(FOLLOW_SECS),
+                        });
                         shared.say(&q);
                         (format!("Question: {q}"), false, r)
                     }
@@ -480,14 +564,48 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
                     continue;
                 }
-                if shared.paused.load(Ordering::SeqCst) {
+                // Spoken while the talk key was held (or hands-free is on): a command, even when
+                // paused and without the wake word.
+                let end = Instant::now().checked_sub(t.latency).unwrap_or_else(Instant::now);
+                let start = end.checked_sub(Duration::from_millis(t.audio_ms as u64)).unwrap_or(end);
+                let keyed = shared.keyed(start, end);
+                if shared.paused.load(Ordering::SeqCst) && !keyed {
                     continue;
                 }
+                let words = match &t.heard {
+                    Heard::Command(c) | Heard::Other(c) => c.clone(),
+                    Heard::WakeOnly => String::new(),
+                };
+                // 3. The answer to a question bungeejump asked ("What should it say?").
+                if let Some(f) = shared.follow_up() {
+                    if !words.trim().is_empty() {
+                        shared.follow.lock().unwrap().take();
+                        shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
+                        if NO.contains(&s.as_str()) || s == "cancel" || s == "never mind" {
+                            shared.send(Event::Info("Okay, left it there.".into()));
+                            continue;
+                        }
+                        if shared.busy.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        beep();
+                        let id = shared.id();
+                        shared.send(Event::VoiceJob { id, intent: words.trim().to_string(), heard_ms: t.latency.as_millis() as u32 });
+                        let _ = jobs.send(Job { id, intent: f.with_answer(&words), t_submit: Instant::now() - t.latency, verify: None });
+                        continue;
+                    }
+                }
+                let key_only = shared.key_only.load(Ordering::SeqCst);
                 if shared.wake_now.swap(false, Ordering::SeqCst) {
                     follow_until = Some(Instant::now() + Duration::from_secs(8));
                 }
-                let open = follow_until.is_some_and(|u| Instant::now() < u);
+                let open = keyed || follow_until.is_some_and(|u| Instant::now() < u);
                 let cmd = match &t.heard {
+                    _ if keyed && !words.trim().is_empty() => words.trim().to_string(),
+                    Heard::Command(_) | Heard::WakeOnly | Heard::Other(_) if key_only && !open => {
+                        shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Ignored });
+                        continue;
+                    }
                     Heard::Command(c) => c.clone(),
                     Heard::WakeOnly => {
                         beep();
@@ -599,4 +717,98 @@ pub fn spawn_hotkey(shared: Arc<Shared>) {
         .expect("spawn hotkey");
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = shared;
+}
+
+/// Turn talk-key presses into listening: hold to talk; a quick double press turns hands-free
+/// listening on or off. Also collects the key picked in Settings.
+pub fn spawn_talk(shared: Arc<Shared>) {
+    use bj_platform::talk::{self, TalkEvent};
+    let (tx, rx) = std::sync::mpsc::channel();
+    talk::subscribe(tx);
+    std::thread::Builder::new()
+        .name("bj-talk".into())
+        .spawn(move || {
+            const TAP: Duration = Duration::from_millis(280);
+            const DOUBLE: Duration = Duration::from_millis(450);
+            let mut last_tap: Option<Instant> = None;
+            let mut was_free = false;
+            for e in rx {
+                let now = Instant::now();
+                match e {
+                    TalkEvent::Captured(vk) => {
+                        *shared.captured.lock().unwrap() = Some(vk);
+                    }
+                    TalkEvent::Down => {
+                        was_free = shared.talk.load(Ordering::SeqCst) == TALK_FREE;
+                        *shared.talk_span.lock().unwrap() = Some(TalkSpan { down: now, up: None });
+                        if !was_free {
+                            shared.talk.store(TALK_HOLD, Ordering::SeqCst);
+                        }
+                    }
+                    TalkEvent::Up => {
+                        let down = shared.talk_span.lock().unwrap().map(|s| s.down).unwrap_or(now);
+                        let tap = now.duration_since(down) < TAP;
+                        if tap {
+                            // A quick tap carries no speech: forget the span.
+                            *shared.talk_span.lock().unwrap() = None;
+                            let double = last_tap.is_some_and(|t| now.duration_since(t) < DOUBLE);
+                            last_tap = if double { None } else { Some(now) };
+                            if double {
+                                if was_free {
+                                    shared.talk.store(TALK_IDLE, Ordering::SeqCst);
+                                    shared.send(Event::Info("Hands-free off".into()));
+                                } else {
+                                    shared.talk.store(TALK_FREE, Ordering::SeqCst);
+                                    shared.paused.store(false, Ordering::SeqCst);
+                                    shared.send(Event::Info(format!("Hands-free on · double-press {} to stop", talk::key_name(talk::key()))));
+                                }
+                                beep();
+                            } else if !was_free {
+                                shared.talk.store(TALK_IDLE, Ordering::SeqCst);
+                            }
+                        } else {
+                            last_tap = None;
+                            if let Some(sp) = shared.talk_span.lock().unwrap().as_mut() {
+                                sp.up = Some(now);
+                            }
+                            if !was_free {
+                                shared.talk.store(TALK_IDLE, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+                shared.ctx.request_repaint();
+            }
+        })
+        .expect("spawn talk");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_counts_only_while_the_key_is_used() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Held from 1 s to 4 s.
+        let span = Some(TalkSpan { down: at(1000), up: Some(at(4000)) });
+        assert!(keyed(TALK_IDLE, span, at(1200), at(3500)));
+        // Started a moment before the key went down (the speech detector keeps a little audio from before).
+        assert!(keyed(TALK_IDLE, span, at(800), at(2000)));
+        // Long before or after: not for us.
+        assert!(!keyed(TALK_IDLE, span, at(100), at(500)));
+        assert!(!keyed(TALK_IDLE, span, at(5000), at(6000)));
+        // Still held.
+        assert!(keyed(TALK_HOLD, Some(TalkSpan { down: at(1000), up: None }), at(1500), at(1900)));
+        // Hands-free takes everything; nothing pressed takes nothing.
+        assert!(keyed(TALK_FREE, None, at(0), at(10)));
+        assert!(!keyed(TALK_IDLE, None, at(0), at(10)));
+    }
+
+    #[test]
+    fn an_answer_goes_back_with_its_question() {
+        let f = FollowUp { intent: "draft an email".into(), question: "What should it say?".into(), until: Instant::now() };
+        assert_eq!(f.with_answer(" tell amma I'll be late "), "draft an email\nYou asked: “What should it say?” The user answered: “tell amma I'll be late”");
+    }
 }

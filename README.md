@@ -219,6 +219,14 @@ frame. Tray menu: show, open, hide, pause, quit. **Ctrl+Alt+Space**: listen now;
 
 Usage is logged to `%LOCALAPPDATA%\bungeejump\usage.jsonl` (one line per AI call: tokens, cache, cost, time).
 
+Talking to it on Windows:
+- **Talk key** (Caps Lock by default, any key in Settings): hold it to talk, no wake word needed; double-press for
+  hands-free listening until the next double-press. "Only listen with the key" ignores all other speech.
+- **Follow-up questions**: when it asks something ("What should the email say?") it listens for the answer for
+  30 s without the wake word. "Draft an email" with no content opens an empty draft and asks.
+- **On-screen glow**: a ring springs onto each target before it is used and a light runs along the screen's edges
+  while a task runs (click-through, hidden from screenshots, still when Windows animations are off).
+
 Reliability on Windows:
 - **Speech runs in its own process** (`bungeejump.exe --voice-worker`, started by the app and closed with it). The
   NVIDIA OpenGL driver grows by ~1.5 MB/s while people talk when CUDA runs in the same process as the window; split

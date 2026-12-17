@@ -24,6 +24,14 @@ const STOP: &[&str] = &[
     "please", "then",
 ];
 
+/// Writing requests ("draft an email", "reply to …"): their text differs every time, so a stored
+/// program must never be replayed for them.
+pub fn is_writing(intent: &str) -> bool {
+    const VERBS: &[&str] = &["draft", "write", "compose", "reply", "respond", "email", "e-mail", "message", "text", "dictate"];
+    let n = normalize(intent);
+    n.split(|c: char| !c.is_alphanumeric() && c != '-').take(4).any(|w| VERBS.contains(&w))
+}
+
 pub fn normalize(intent: &str) -> String {
     intent.trim().trim_end_matches(['.', '!']).split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
@@ -98,6 +106,9 @@ impl Memory {
 
     /// Latest stored program for exactly this intent in this app.
     pub fn exact(&self, app: &str, intent: &str) -> Option<&Value> {
+        if is_writing(intent) {
+            return None;
+        }
         let n = normalize(intent);
         self.records.iter().rev().find(|r| {
             r["kind"] == "program" && r["app"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(app)) && r["norm"] == n.as_str()
@@ -113,7 +124,7 @@ impl Memory {
     }
 
     pub fn save_program(&mut self, app: &str, intent: &str, steps: Vec<Value>, done: Value) {
-        if steps.is_empty() {
+        if steps.is_empty() || is_writing(intent) {
             return;
         }
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -178,6 +189,14 @@ fn mask(step: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn writing_requests_are_never_replayed() {
+        assert!(is_writing("draft an email"));
+        assert!(is_writing("Write a message to Ravi"));
+        assert!(is_writing("reply to this"));
+        assert!(!is_writing("open gmail in chrome"));
+        assert!(!is_writing("set volume to 30"));
+    }
     #[test]
     fn normalize_and_mask() {
         assert_eq!(normalize("  Create a new folder  named reports. "), "create a new folder named reports");

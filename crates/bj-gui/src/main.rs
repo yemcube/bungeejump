@@ -60,6 +60,12 @@ struct Settings {
     mode: u8,
     background: bool,
     show_targets: bool,
+    /// Glow along the screen's edges while a task runs.
+    aura: bool,
+    /// The talk key (Windows virtual-key code; 0 off): hold to talk, double-press for hands-free.
+    talk_key: u32,
+    /// Only act on speech while the talk key is used.
+    key_only: bool,
     compact: bool,
     pos: Option<(f32, f32)>,
     /// AI provider chosen in the app ("" = use `.env`). The key lives in the OS credential store.
@@ -84,6 +90,9 @@ impl Default for Settings {
             mode: 0,
             background: false,
             show_targets: true,
+            aura: true,
+            talk_key: bj_platform::talk::DEFAULT_KEY,
+            key_only: false,
             compact: true,
             pos: None,
             provider: String::new(),
@@ -113,6 +122,9 @@ impl Settings {
             mode: n("mode", d.mode as u64).min(2) as u8,
             background: b("background", d.background),
             show_targets: b("show_targets", d.show_targets),
+            aura: b("aura", d.aura),
+            talk_key: n("talk_key", d.talk_key as u64).min(255) as u32,
+            key_only: b("key_only", d.key_only),
             compact: b("compact", d.compact),
             provider: v["provider"].as_str().unwrap_or_default().to_string(),
             model: v["model"].as_str().unwrap_or_default().to_string(),
@@ -129,6 +141,7 @@ impl Settings {
             "mic": self.mic, "speak": self.speak, "silence_ms": self.silence_ms, "wake": self.wake, "verify": self.verify,
             "fast_model": self.fast_model, "live_captions": self.live_captions, "takeover": self.takeover, "mode": self.mode,
             "background": self.background, "show_targets": self.show_targets, "compact": self.compact,
+            "talk_key": self.talk_key, "key_only": self.key_only, "aura": self.aura,
             "x": self.pos.map(|p| p.0), "y": self.pos.map(|p| p.1),
             "provider": self.provider, "model": self.model, "base_url": self.base_url, "onboarded": self.onboarded,
         })
@@ -143,6 +156,7 @@ impl Settings {
             },
             background: self.background,
             show_targets: self.show_targets,
+            aura: self.aura,
             verify: match self.verify {
                 1 => Verify::Always,
                 2 => Verify::Never,
@@ -269,6 +283,8 @@ struct App {
     page_fresh: bool,
     region: Option<[i32; 5]>,
     toast_gen: u64,
+    /// Settings is waiting for the user to press the new talk key.
+    capturing: bool,
     /// `--demo`: a scripted run through every state (no microphone needed).
     demo: Option<(Instant, usize)>,
     win_w: f32,
@@ -403,11 +419,18 @@ impl App {
             run: Mutex::new(settings.run_cfg()),
             wake_now: AtomicBool::new(false),
             planner: Mutex::new(None),
+            talk: Default::default(),
+            talk_span: Mutex::new(None),
+            key_only: AtomicBool::new(settings.key_only && settings.talk_key != 0),
+            captured: Mutex::new(None),
+            follow: Mutex::new(None),
         });
         shared.set_provider(settings.provider_cfg());
         agent::set_takeover(settings.takeover);
         agent::spawn_agent(shared.clone(), jrx);
         agent::spawn_hotkey(shared.clone());
+        agent::spawn_talk(shared.clone());
+        bj_platform::talk::set_key(settings.talk_key);
         let (tray_tx, tray_rx) = std::sync::mpsc::channel();
         let tray = make_tray(tray_tx, cc.egui_ctx.clone());
         let form = onboard::ProviderForm::from_settings(&settings.provider, &settings.model, &settings.base_url);
@@ -447,6 +470,7 @@ impl App {
             page_fresh: true,
             region: None,
             toast_gen: 0,
+            capturing: false,
             demo: std::env::args().any(|a| a == "--demo").then(|| (Instant::now(), usize::MAX)),
             win_w: PILL_MIN + 2.0 * MARGIN,
             center_x: None,
@@ -509,7 +533,12 @@ impl App {
         }
         let id = self.shared.id();
         self.push_item(id, intent.clone(), Source::Typed, None);
-        let _ = self.jobs.send(Job { id, intent, t_submit: Instant::now(), verify: None });
+        // Typed while bungeejump waits for an answer ("What should it say?"): that answer.
+        let full = match self.shared.follow.lock().unwrap().take().filter(|f| Instant::now() < f.until) {
+            Some(f) => f.with_answer(&intent),
+            None => intent,
+        };
+        let _ = self.jobs.send(Job { id, intent: full, t_submit: Instant::now(), verify: None });
         self.input.clear();
     }
 
@@ -551,6 +580,10 @@ impl App {
         self.shared.speak.store(self.settings.speak, Ordering::SeqCst);
         *self.shared.run.lock().unwrap() = self.settings.run_cfg();
         agent::set_takeover(self.settings.takeover);
+        if self.settings.talk_key != before.talk_key {
+            bj_platform::talk::set_key(self.settings.talk_key);
+        }
+        self.shared.key_only.store(self.settings.key_only && self.settings.talk_key != 0, Ordering::SeqCst);
         if self.settings.voice_key() != before.voice_key() {
             self.start_voice();
         }
@@ -783,7 +816,24 @@ impl App {
             return Line { mood: Mood::Asking, text: text.clone(), sub: format!("say yes or no · {}s", left.max(0)) };
         }
         let partial = self.meter.partial.lock().unwrap().clone();
-        if self.meter.speech.load(Ordering::Relaxed) && !paused && !busy {
+        let talk = self.shared.talk.load(Ordering::Relaxed);
+        let key = bj_platform::talk::key_name(self.settings.talk_key);
+        if talk == agent::TALK_HOLD && !busy {
+            return Line { mood: Mood::Hearing, text: if partial.is_empty() { "Listening…".into() } else { partial }, sub: format!("let go of {key} when you're done") };
+        }
+        if let Some(f) = self.shared.follow_up() {
+            if !busy {
+                let left = f.until.saturating_duration_since(Instant::now()).as_secs();
+                let (text, sub) = if self.meter.speech.load(Ordering::Relaxed) && !partial.is_empty() {
+                    (partial.clone(), "answering…".to_string())
+                } else {
+                    (f.question.clone(), format!("just say it, or type it · {left}s"))
+                };
+                return Line { mood: Mood::Hearing, text, sub };
+            }
+        }
+        let key_only = self.settings.key_only && self.settings.talk_key != 0;
+        if self.meter.speech.load(Ordering::Relaxed) && !paused && !busy && (!key_only || talk == agent::TALK_FREE) {
             return Line { mood: Mood::Hearing, text: if partial.is_empty() { "Listening…".into() } else { partial }, sub: String::new() };
         }
         if busy {
@@ -832,8 +882,15 @@ impl App {
         if self.voice.is_none() {
             return Line { mood: Mood::Thinking, text: "Starting…".into(), sub: "loading speech model".into() };
         }
+        if talk == agent::TALK_FREE {
+            return Line { mood: Mood::Idle, text: "Hands-free".into(), sub: format!("just talk · double-press {key} to stop") };
+        }
+        if key_only {
+            return Line { mood: Mood::Idle, text: format!("Hold {key} to talk"), sub: "double-press for hands-free".into() };
+        }
         let text = if self.settings.wake { "Say “Bungee, …”" } else { "Listening" };
-        Line { mood: Mood::Idle, text: text.into(), sub: "try “open Gmail in Chrome”".into() }
+        let sub = if self.settings.talk_key != 0 { format!("or hold {key} · try “open Gmail in Chrome”") } else { "try “open Gmail in Chrome”".into() };
+        Line { mood: Mood::Idle, text: text.into(), sub }
     }
 
     fn pose(m: Mood) -> Pose {
@@ -1729,6 +1786,38 @@ impl App {
                         }
                     });
                 });
+                if bj_platform::talk::supported() {
+                    if let Some(vk) = self.shared.captured.lock().unwrap().take() {
+                        self.capturing = false;
+                        if vk != 0 {
+                            s.talk_key = vk;
+                            toast = Some("Talk key set");
+                        }
+                    }
+                    ui::divider(ui, &t);
+                    let capturing = &mut self.capturing;
+                    ui::row(ui, "Talk key", "Hold it to talk · double-press for hands-free", &t, |ui| {
+                        let name = if s.talk_key == 0 { "Off".to_string() } else { bj_platform::talk::key_name(s.talk_key) };
+                        if ui::keycap(ui, &name, *capturing, &t).on_hover_text("Click, then press the key you want").clicked() {
+                            *capturing = !*capturing;
+                            if *capturing {
+                                bj_platform::talk::capture();
+                            } else {
+                                bj_platform::talk::cancel_capture();
+                            }
+                        }
+                        ui.add_space(6.0);
+                        if s.talk_key != 0 && !*capturing && ui::link(ui, "Turn off", &t).clicked() {
+                            s.talk_key = 0;
+                        }
+                    });
+                    if s.talk_key != 0 {
+                        ui::divider(ui, &t);
+                        ui::row(ui, "Only listen with the key", "Ignore speech unless the talk key is held or hands-free is on", &t, |ui| {
+                            ui::toggle(ui, &mut s.key_only, &t);
+                        });
+                    }
+                }
                 ui::divider(ui, &t);
                 ui::row(ui, "Wake word", "Only act on sentences that start with “Bungee”", &t, |ui| {
                     ui::toggle(ui, &mut s.wake, &t);
@@ -1762,9 +1851,16 @@ impl App {
                     ui::segmented(ui, &mut s.mode, &["Do it", "Guide me", "Dry run"], &t);
                 });
                 ui::divider(ui, &t);
-                ui::row(ui, "Outline targets", "Flash what it is about to click", &t, |ui| {
+                ui::row(ui, "Outline targets", "A glowing ring shows what it is about to click", &t, |ui| {
                     ui::toggle(ui, &mut s.show_targets, &t);
                 });
+                #[cfg(windows)]
+                {
+                    ui::divider(ui, &t);
+                    ui::row(ui, "Glow while working", "A soft light along the screen's edges while a task runs", &t, |ui| {
+                        ui::toggle(ui, &mut s.aura, &t);
+                    });
+                }
                 ui::divider(ui, &t);
                 ui::row(ui, "Stop when I take over", "Using the mouse or keyboard stops the task", &t, |ui| {
                     ui::toggle(ui, &mut s.takeover, &t);
@@ -1798,6 +1894,10 @@ impl App {
                     ui::kv(ui, "Speech detector", if v.neural { "Silero (ignores noise and music)" } else { "loudness" }, &t);
                 }
                 ui::kv(ui, "Hotkey", &format!("{}: listen now", onboard::hotkey_label()), &t);
+                if self.settings.talk_key != 0 {
+                    let k = bj_platform::talk::key_name(self.settings.talk_key);
+                    ui::kv(ui, "Talk key", &format!("hold {k} to talk, double-press for hands-free"), &t);
+                }
                 ui::kv(ui, "Animations", if motion::reduced(ui.ctx()) { "reduced (system setting)" } else { "on" }, &t);
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
