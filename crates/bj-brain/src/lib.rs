@@ -188,6 +188,15 @@ Rules:
     and look at the screenshot: if it is not where it belongs, move it with the X/Y fields of the design panel
     (set_value), or press shift+2 to see it. When asked to improve or redo a design, paste a better complete
     SVG and delete the old layers (select them, delete key) rather than editing shapes one by one.
+24. RECENT is the running memory of this session. The INTENT often continues it: "it", "that", "this", "them",
+    "the frame", "again", "still", "also", "now make it ..." mean the thing the last requests made or changed
+    (the layer pasted, the frame drawn, the tab opened). Act on that thing without asking which one. When the
+    user says it did not work ("it still hasn't aligned", "nothing changed"), the earlier "said done" was wrong:
+    look at the screen and do it properly another way, and check the result before done.
+25. Figma: X/Y in the design panel are relative to the parent frame. "Align X to the top" of its frame: select
+    X (its name in the layers list), then set_value Y to 0 (the runtime types it and presses enter), or use
+    the "Align top" button of the design panel; "center it": Align horizontal centers. Resize with W/H.
+    Before done, look at the screenshot to see that it moved.
 23. CAMERA: when a CAMERA photo is attached, "you see" means the photo and "I"/"me" is the person in it.
     Count and describe carefully (fingers held up, objects, gestures) and answer with {"answer":...}.
     Never claim to see something that is not in it; if the photo is dark or blurred, say so.
@@ -206,6 +215,8 @@ pub struct PlanRequest {
     pub image: Option<String>,
     /// A photo just taken with the user's webcam (PNG, base64), for questions about the user.
     pub camera: Option<String>,
+    /// The session's running memory: earlier requests, what was done, where, how they ended.
+    pub recent: Vec<String>,
     /// What the user told bungeejump about themselves (local knowledge), relevant ones first.
     pub facts: Vec<String>,
     /// The user's corrections of earlier attempts at similar requests.
@@ -217,7 +228,16 @@ pub struct PlanRequest {
 
 impl PlanRequest {
     pub fn user_text(&self) -> String {
-        let mut s = format!("INTENT: {}\n", self.intent);
+        let mut s = String::new();
+        if !self.recent.is_empty() {
+            s.push_str("RECENT (earlier requests in this session, oldest first):\n");
+            for r in &self.recent {
+                s.push_str("- ");
+                s.push_str(r);
+                s.push('\n');
+            }
+        }
+        s.push_str(&format!("INTENT: {}\n", self.intent));
         if !self.progress.is_empty() {
             s.push_str("PROGRESS:\n");
             for p in &self.progress {

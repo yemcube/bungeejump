@@ -143,6 +143,12 @@ Chatter must be ignored:
       a complete status bar (9:41, signal, wifi, battery) as editable layers. If Figma does not take the paste,
       it imports the same design with Place image (Ctrl+Shift+K). Then "make it white" or "add a notch" changes it.
 - [ ] Typing a size into Figma's W/H fields and pressing Enter no longer asks "may send?".
+- [ ] Running memory: in Figma, "add a status bar to frame 4", then "align that to the top", then "make it white":
+      each one works on the status bar without naming it again. If something did not happen, just say "it still
+      hasn't moved": it tries again another way and looks at the canvas before saying it is done.
+- [ ] Figma's X/Y/W/H boxes: "set its width to 300" changes the layer (the value is typed and Enter pressed).
+- [ ] "Remove everything except the circle" in Figma deletes without asking "Should I key delete?" each time;
+      anywhere else, a question it already asked in the same request is not asked again.
 - [ ] While it waits for an answer ("What should it say?"), saying a new command ("open the camera app") runs
       that command instead of being taken as the answer.
 

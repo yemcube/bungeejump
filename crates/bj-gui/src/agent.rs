@@ -793,6 +793,16 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                         continue;
                     }
                     Heard::Other(o) if open => o.clone(),
+                    // "It still hasn't aligned", said right after a request: that request did not
+                    // work. Mark it, and run this with the session's running memory, which says what
+                    // "it" is.
+                    Heard::Other(o) if is_complaint(o) && bj_exec::recent::last_within(Duration::from_secs(90)).is_some() => {
+                        if let Some((id, intent)) = shared.last_done.lock().unwrap().clone() {
+                            diary::write("flag", json!({ "id": id, "intent": intent, "how": "complaint" }));
+                            shared.send(Event::Flagged { id });
+                        }
+                        o.clone()
+                    }
                     Heard::Other(_) => {
                         shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Ignored });
                         continue;
@@ -833,6 +843,16 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
             }
         })
         .expect("spawn voice");
+}
+
+/// "It still hasn't aligned", "nothing happened", "that's not it": the last request did not work.
+pub fn is_complaint(text: &str) -> bool {
+    let t = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase().replace('’', "'");
+    const START: &[&str] = &["it still", "still ", "it didn't", "it did not", "it hasn't", "it haven't", "it has not", "it's still",
+        "that didn't", "that did not", "that's not", "that is not", "it's not", "it is not", "nothing happened", "nothing changed",
+        "not working", "it doesn't", "it does not", "that doesn't", "try again", "do it again", "you didn't", "you did not",
+        "you haven't", "you have not", "it's wrong", "that's wrong", "wrong one", "not there"];
+    START.iter().any(|p| t.starts_with(p)) && t.split_whitespace().count() <= 16
 }
 
 /// A new, standalone request ("open the camera app", "go to gmail"), even when said while a
@@ -1032,6 +1052,16 @@ mod tests {
     fn an_answer_goes_back_with_its_question() {
         let f = FollowUp { intent: "draft an email".into(), question: "What should it say?".into(), until: Instant::now() };
         assert_eq!(f.with_answer(" tell amma I'll be late "), "draft an email\nYou asked: “What should it say?” The user answered: “tell amma I'll be late”");
+    }
+
+    #[test]
+    fn complaints() {
+        assert!(is_complaint("It still haven't aligned."));
+        assert!(is_complaint("Nothing happened"));
+        assert!(is_complaint("it didn't move it to the top"));
+        assert!(is_complaint("You didn't add the battery icon"));
+        assert!(!is_complaint("what a nice day"));
+        assert!(!is_complaint("it's raining outside so I'll stay in today"));
     }
 
     #[test]

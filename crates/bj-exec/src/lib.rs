@@ -8,6 +8,7 @@
 
 pub mod knowledge;
 pub mod memory;
+pub mod recent;
 pub mod reflex;
 pub mod usage;
 
@@ -144,6 +145,27 @@ pub fn run_command(
 ) -> Result<(Outcome, &'static str)> {
     let mut ex = Executor::new(p, Options { yes: false, verbose: false, ..opts }, confirm);
     ex.t_submit = t_submit;
+    let res = run_command_in(&mut ex, intent, t_submit, planner, target.clone());
+    // The session's running memory: what was asked, what was done where, how it ended.
+    let outcome = match &res {
+        Ok((Outcome::Done, _)) => "said done".to_string(),
+        Ok((Outcome::Killed, _)) => "stopped by the user".to_string(),
+        Ok((Outcome::Asked(q), _)) => format!("asked the user: {q}"),
+        Ok((Outcome::Failed(w), _)) => format!("failed: {}", clean_need_ai_text(w)),
+        Err(e) => format!("error: {e:#}"),
+    };
+    let window = ex.worked_in.clone().or_else(|| target.as_ref().map(|t| t.title.clone()));
+    recent::record(intent, window.as_deref(), &ex.did, &outcome);
+    res
+}
+
+fn run_command_in(
+    ex: &mut Executor,
+    intent: &str,
+    t_submit: Instant,
+    planner: Option<Arc<dyn Planner>>,
+    target: Option<WindowInfo>,
+) -> Result<(Outcome, &'static str)> {
     // Rock, paper, scissors with the webcam.
     if let Some(pl) = &planner {
         if ex.opts.mode == Mode::Act && is_rock_paper_scissors(intent) {
@@ -315,6 +337,14 @@ pub struct Executor<'a> {
     camera_pre: Option<String>,
     /// The last design pasted with paste_svg, also saved as a file (for importing it instead).
     last_svg_file: Option<std::path::PathBuf>,
+    /// What this request did, in words, for the running memory of the session ([`recent`]).
+    did: Vec<String>,
+    /// The window the request worked in (for the running memory).
+    worked_in: Option<String>,
+    /// Confirmations the user already gave in this request: the same question is not asked twice.
+    approved: std::collections::HashSet<String>,
+    /// The request worked in a design or drawing app (its programs are not remembered for replay).
+    saw_canvas: bool,
     /// What the user told bungeejump about themselves, and lessons from their corrections.
     pub knowledge: knowledge::Knowledge,
     /// The planner's stages for this request, and the one it is on (1-based).
@@ -364,6 +394,10 @@ impl<'a> Executor<'a> {
             want_camera: false,
             camera_pre: None,
             last_svg_file: None,
+            did: vec![],
+            worked_in: None,
+            approved: Default::default(),
+            saw_canvas: false,
             knowledge: knowledge::Knowledge::open(),
             plan: vec![],
             at: 0,
@@ -504,7 +538,17 @@ impl<'a> Executor<'a> {
             Op::OpenUrl { url, browser } => format!("open {}{}", url_host(url), browser.as_deref().map(|b| format!(" in {b}")).unwrap_or_default()),
             Op::Look => "look at the screen".into(),
             Op::Camera => "look through the camera".into(),
-            Op::PasteSvg(svg) => format!("paste a design ({} kB of SVG)", svg.len().div_ceil(1024)),
+            Op::PasteSvg(svg) => {
+                // Name it by its layer names ("Status Bar") so "that" can be found later.
+                let names: Vec<String> = Regex::new(r#"\bid="([^"]{2,40})""#)
+                    .map(|re| re.captures_iter(svg).take(3).map(|c| c[1].to_string()).collect())
+                    .unwrap_or_default();
+                if names.is_empty() {
+                    format!("paste a design ({} kB of SVG)", svg.len().div_ceil(1024))
+                } else {
+                    format!("paste a design with layers {}", names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", "))
+                }
+            }
             Op::CloseWindow => "close the window".into(),
             Op::Place(w) => format!("move the window to the {}", w.replace('-', " ")),
         }
@@ -712,7 +756,12 @@ impl<'a> Executor<'a> {
                 let k = k.to_lowercase().replace(' ', "");
                 // macOS: Command+Q quits, Command+Backspace moves Finder items to the Trash.
                 let mac_risky = cfg!(target_os = "macos") && ["ctrl+q", "cmd+q", "cmd+w", "cmd+backspace", "cmd+delete"].contains(&k.as_str());
+                // Deleting shapes in a design app when the request says to remove them is the task itself.
+                let asked_delete = is_canvas(&fg)
+                    && matches!(k.as_str(), "delete" | "backspace")
+                    && ["delete", "remove", "erase", "clear", "get rid of", "only keep", "apart from", "except"].iter().any(|w| self.intent_lc.contains(w));
                 if (["delete", "shift+delete", "alt+f4", "ctrl+w", "ctrl+shift+w"].contains(&k.as_str()) || mac_risky)
+                    && !asked_delete
                     && !matches!(proc.as_str(), "notepad.exe" | "mspaint.exe" | "calculatorapp.exe" | "charmap.exe" | "textedit" | "calculator")
                 {
                     return Ok(Some(format!("key {k} in \"{}\"", fg.title)));
@@ -859,6 +908,8 @@ impl<'a> Executor<'a> {
         if gate.is_some() && self.preapproved.as_deref() == Some(s.raw.as_str()) {
             self.preapproved = None;
             self.trace.ev("confirm_preapproved", json!({ "step": s.raw }));
+        } else if let Some(reason) = gate.as_ref().filter(|r| self.approved.contains(*r)) {
+            self.trace.ev("confirm_again_approved", json!({ "reason": reason }));
         } else if let Some(reason) = gate {
             self.trace.ev("confirm_asked", json!({ "reason": reason }));
             self.confirmed_any = true;
@@ -868,12 +919,24 @@ impl<'a> Executor<'a> {
             if !ok {
                 bail!("user declined: {reason}");
             }
+            self.approved.insert(reason);
         }
         let t0 = Instant::now();
         let fg_before = self.p.foreground_window().map(|w| w.handle).unwrap_or(0);
         let mut via = "";
         match &s.op {
             Op::Press(t) => via = self.perform(t, Action::Press)?,
+            Op::SetValue(t, text) if is_canvas(&fg_info) && !self.opts.background => {
+                // Design apps (Figma's X/Y/W/H boxes) take a value only when it is typed and
+                // committed with Enter; setting it underneath changes nothing on the canvas.
+                self.perform(t, Action::Focus)?;
+                std::thread::sleep(Duration::from_millis(60));
+                self.p.inject_keys("ctrl+a")?;
+                self.p.inject_text(text)?;
+                self.p.inject_keys("enter")?;
+                std::thread::sleep(Duration::from_millis(120));
+                via = "typed+enter";
+            }
             Op::SetValue(t, text) => {
                 via = self.perform(t, Action::SetValue(text.clone()))?;
                 self.note_text_target();
@@ -1021,6 +1084,17 @@ impl<'a> Executor<'a> {
             self.trace.ev("first_action", json!({ "since_submit_ms": self.t_submit.elapsed().as_secs_f64() * 1000.0 }));
         }
         self.trace.ev("step_done", json!({ "step": s.raw, "via": via, "act_ms": act_ms, "fg": fg_info.title, "fg_process": fg_info.process }));
+        if !matches!(s.op, Op::Look | Op::Wait(_) | Op::Camera) {
+            self.did.push(self.describe_step(s));
+            if !fg_info.title.is_empty() {
+                self.worked_in = Some(fg_info.title.clone());
+            }
+        }
+        // A change in a design app is only known to have worked once it is seen.
+        if is_canvas(&fg_info) && !matches!(s.op, Op::Look | Op::Wait(_) | Op::Camera | Op::OpenApp { .. } | Op::OpenUrl { .. }) {
+            self.pointer_unchecked = true;
+            self.saw_canvas = true;
+        }
         // Ablation: a fixed sleep after every step in place of watching for the expected change.
         if let Some(ms) = std::env::var("BJ_FIXED_SLEEP_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_millis(ms));
@@ -1676,7 +1750,10 @@ impl<'a> Executor<'a> {
         self.confirmed_any = false;
         let app = target.process.clone();
         // Exact-match program cache: replay what worked for this very intent, verified step by step.
-        if let Some(rec) = self.memory.exact(&app, intent).cloned() {
+        // Replay a remembered program only where it is safe to: not in design apps, not for a
+        // request that points at something on the screen.
+        let replay_ok = !is_canvas(&target) && !points_at_something(intent);
+        if let Some(rec) = self.memory.exact(&app, intent).cloned().filter(|_| replay_ok) {
             self.observe(&target)?;
             self.trace.ev("cache_replay", json!({ "steps": rec["steps"].as_array().map(|a| a.len()) }));
             self.say("[memory] replaying the program that worked for this intent before");
@@ -1783,6 +1860,7 @@ impl<'a> Executor<'a> {
             // (games, canvases, remote desktops), or on a retry after a failed round.
             let vision = std::env::var("BJ_VISION").unwrap_or_default();
             let canvas = is_canvas(&win);
+            self.saw_canvas |= canvas;
             if canvas {
                 budget = budget.max(self.opts.max_calls + 4);
             }
@@ -1858,6 +1936,7 @@ impl<'a> Executor<'a> {
                 think,
                 image,
                 camera,
+                recent: recent::lines(),
                 facts,
                 lessons,
                 plan: self.plan.clone(),
@@ -2041,7 +2120,7 @@ impl<'a> Executor<'a> {
                         self.want_look = true;
                         budget = budget.max(call + 2);
                         progress.push(
-                            "VERIFY: you acted with pointer steps and have not seen the result. Look at the screenshot and check each thing that was asked for, one by one: \
+                            "VERIFY: you changed a canvas or design and have not seen the result. Look at the screenshot and check each thing that was asked for, one by one: \
                              if every one is visible, the result is complete, fully inside the drawing area and what was asked, reply {\"done\":{}}; \
                              otherwise fix only what is wrong (ctrl+z undoes the last change). Never repeat a step that already worked."
                                 .into(),
@@ -2066,7 +2145,9 @@ impl<'a> Executor<'a> {
                     let verified = done_port.as_ref().is_some_and(|d| d["done"].as_object().is_some_and(|o| !o.is_empty()));
                     // A run that needed a second try is not a program: its later rounds fixed up a
                     // state the first one left, and replaying all of them repeats steps.
-                    if verified && !self.confirmed_any && failed_calls.is_empty() && !kept.iter().any(|v| v.is_null()) {
+                    // Not for design apps (what is selected and where it is changes every time) nor
+                    // for requests that point at something ("align that"): replaying them is a guess.
+                    if verified && !self.confirmed_any && failed_calls.is_empty() && !kept.iter().any(|v| v.is_null()) && !self.saw_canvas && !points_at_something(intent) {
                         self.memory.save_program(&app, intent, kept, done_port.unwrap());
                     }
                     return Ok(Outcome::Done);
@@ -2091,6 +2172,7 @@ impl<'a> Executor<'a> {
                     // Spoken and shown; never saved as a program (the answer changes).
                     self.trace.ev("answer", json!({ "text": a }));
                     self.say(&format!("[answer] {a}"));
+                    self.did.push(format!("answered: {a}"));
                     self.emit(RunEvent::Say(a));
                     self.trace.ev("done", json!({ "calls": call + 1, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0 }));
                     return Ok(Outcome::Done);
@@ -2445,6 +2527,15 @@ mod safety_tests {
     }
 
     #[test]
+    fn pointing_requests() {
+        assert!(points_at_something("align that to the top"));
+        assert!(points_at_something("make it bigger"));
+        assert!(points_at_something("do it again."));
+        assert!(!points_at_something("align the status bar to the top"));
+        assert!(!points_at_something("open notepad"));
+    }
+
+    #[test]
     fn sending_pages() {
         let w = |p: &str, t: &str| WindowInfo { process: p.into(), title: t.into(), ..Default::default() };
         assert!(!may_send_here(&w("chrome.exe", "Untitled – Figma - Google Chrome")));
@@ -2554,4 +2645,18 @@ pub fn is_rock_paper_scissors(intent: &str) -> bool {
     RE.get_or_init(|| Regex::new(r"(?i)\brock[\s,.-]+papers?[\s,.-]+(and\s+)?scissors?\b").unwrap()).is_match(intent)
         && !intent.to_lowercase().contains("draw")
         && !intent.to_lowercase().contains("search")
+}
+
+/// Text of a failure without the "needs the AI" marker.
+fn clean_need_ai_text(m: &str) -> String {
+    m.replace(NEED_AI, "").replace(ASK, "").trim().to_string()
+}
+
+/// Does the request point at something on the screen or from just before ("align that",
+/// "make it bigger", "move this up", "again")? Such requests are not replayed from memory.
+pub fn points_at_something(intent: &str) -> bool {
+    let i = format!(" {} ", intent.to_lowercase().replace(['.', ',', '!', '?'], " "));
+    [" that ", " it ", " this ", " these ", " those ", " them ", " again ", " still ", " the same ", " selected ", " selection "]
+        .iter()
+        .any(|w| i.contains(w))
 }
