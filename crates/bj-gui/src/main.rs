@@ -981,7 +981,7 @@ impl App {
             }
             match line.mood {
                 Mood::Done => motion::kick(ctx, kid("pill-y"), 150.0),
-                Mood::Failed | Mood::Problem => motion::kick(ctx, kid("shake"), -650.0),
+                Mood::Failed | Mood::Problem => motion::kick(ctx, kid("shake"), -420.0),
                 _ => {}
             }
         }
@@ -1080,7 +1080,7 @@ impl App {
         }
         let inside = ctx.pointer_hover_pos().is_some_and(|p| pill.contains(p));
         let hov = motion::animate(&ctx, kid("pill-hover"), if inside { 1.0 } else { 0.0 }, Feel::SNAPPY);
-        let shake = motion::animate(&ctx, kid("shake"), 0.0, Feel { stiffness: 620.0, damping: 11.0 });
+        let shake = motion::animate(&ctx, kid("shake"), 0.0, Feel::SHAKE);
         let p = painter.with_clip_rect(pill.shrink(1.0));
 
         // The character (click: poke it).
@@ -1267,7 +1267,7 @@ impl App {
         // Top row: tile (the character in the field colour), name, tabs.
         let tile = Rect::from_min_size(Pos2::new(rect.left() + 26.0, rect.top() + 15.0), Vec2::splat(24.0));
         fp.rect_filled(tile, CornerRadius::same(7), ink);
-        self.mascot.paint(&fp, tile.shrink(4.0), fill, 1.4);
+        mascot::Mascot::paint_still(&fp, tile.shrink(4.0), fill, 1.4);
         let name = fp.text(Pos2::new(tile.right() + 10.0, tile.center().y), egui::Align2::LEFT_CENTER, "bungeejump", ui::semi(15.0), ink);
         if let Some(i) = ui::tabs(ui, Pos2::new(name.right() + 30.0, tile.center().y), &["Now", "History", "Usage", "Settings"], self.page as usize, ink) {
             self.go(&ctx, [Page::Now, Page::History, Page::Usage, Page::Settings][i]);
@@ -1287,7 +1287,7 @@ impl App {
 
         // Status, caption and actions.
         let left = field.left() + 34.0;
-        let shake = motion::animate(&ctx, kid("shake"), 0.0, Feel { stiffness: 620.0, damping: 11.0 });
+        let shake = motion::animate(&ctx, kid("shake"), 0.0, Feel::SHAKE);
         let (k_in, k_out) = self.line_springs(&ctx);
         let acts = Self::actions(line.mood);
         let bad = matches!(line.mood, Mood::Failed | Mood::Problem);

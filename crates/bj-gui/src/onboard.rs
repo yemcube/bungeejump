@@ -398,7 +398,7 @@ impl App {
         }
         let tile = Rect::from_min_size(Pos2::new(rect.left() + 26.0, rect.top() + 15.0), Vec2::splat(24.0));
         fp.rect_filled(tile, CornerRadius::same(7), ink);
-        self.mascot.paint(&fp, tile.shrink(4.0), fill, 1.4);
+        crate::mascot::Mascot::paint_still(&fp, tile.shrink(4.0), fill, 1.4);
         fp.text(Pos2::new(tile.right() + 10.0, tile.center().y), egui::Align2::LEFT_CENTER, "bungeejump", ui::semi(15.0), ink);
         ui::progress_dots(ui, Pos2::new(rect.center().x, tile.center().y), STEPS, step, ink);
 
@@ -422,24 +422,35 @@ impl App {
         };
         let left = rect.left() + 40.0;
         let text_w = (mrect.left() - 40.0 - left).max(260.0);
-        let rise = motion::animate(&ctx, kid("ob-rise"), 0.0, Feel::BOUNCY);
-        let a = motion::clamp01(1.0 - rise / 24.0);
+        // Choreography: on the first hello the character lands first and the words follow its
+        // catch; on later steps the title leads and the step's content follows a beat after.
+        // The first hello is timed on the character's own clock (in step with its fall even if
+        // the first frames stutter); later steps from when they appeared.
+        let intro = step == 0 && !ctx.data(|d| d.get_temp::<bool>(kid("ob-went")).unwrap_or(false));
+        let t0 = if intro { ctx.input(|i| i.time) - self.mascot.since_jump() as f64 } else { self.ob_t0(&ctx) };
+        let first = crate::mascot::CATCH_AT - 0.12;
+        let [d_title, d_sub, d_go, d_hint] = if intro { [first, first + 0.1, first + 0.26, first + 0.34] } else { [0.0, 0.05, 0.0, 0.0] };
+        let k_title = motion::staged(&ctx, kid("ob-k-title"), t0, d_title, Feel::EMERGE);
+        let k_sub = motion::staged(&ctx, kid("ob-k-sub"), t0, d_sub, Feel::EMERGE);
+        // Opacity leads position: the words are readable before they stop moving.
+        let (a, a_sub) = (motion::clamp01(k_title * 1.5), motion::clamp01(k_sub * 1.5));
         let title_font = ui::semi(if step == 0 { 50.0 } else { 38.0 });
         let tg = crate::layout_wrapped(&painter, title, &title_font, -title_font.size * 0.03, text_w, 2);
         let sg = painter.layout(sub.to_string(), ui::body(if step == 0 { 18.0 } else { 15.5 }), ink, text_w.min(560.0));
         let block_h = tg.size().y + 10.0 + sg.size().y + if step == 0 { 76.0 } else { 0.0 };
         let top = if step == 0 { field.center().y - block_h / 2.0 - 10.0 } else { field.top() + TOP_H + (band - TOP_H - block_h) / 2.0 };
-        let top = top + rise;
+        let rise = if step == 0 { 22.0 } else { 16.0 };
         let tsize = tg.size();
-        fp.galley_with_override_text_color(Pos2::new(left, top), tg, ui::alpha(ink, a));
-        fp.galley_with_override_text_color(Pos2::new(left, top + tsize.y + 10.0), sg.clone(), ui::alpha(ui::mix(ink, fill, 0.22), a));
+        fp.galley_with_override_text_color(Pos2::new(left, top + rise * (1.0 - k_title)), tg, ui::alpha(ink, a));
+        fp.galley_with_override_text_color(Pos2::new(left, top + tsize.y + 10.0 + rise * (1.0 - k_sub)), sg.clone(), ui::alpha(ui::mix(ink, fill, 0.22), a_sub));
         if step == 0 {
             let r = Rect::from_min_size(Pos2::new(left, top + tsize.y + 10.0 + sg.size().y + 30.0), Vec2::new(150.0, 46.0));
-            let appear = motion::animate_from(&ctx, kid("ob-go"), 0.0, 1.0, Feel::BOUNCY);
-            if ui::button_at(ui, r, "Let’s go", Btn::OnField(ink), &t, "ob-go", appear).clicked() {
+            let appear = motion::staged(&ctx, kid("ob-go"), t0, d_go, Feel::BOUNCY);
+            if appear > 0.01 && ui::button_at(ui, r, "Let’s go", Btn::OnField(ink), &t, "ob-go", appear).clicked() {
                 self.onboard_go(&ctx, 1);
             }
-            fp.text(Pos2::new(r.right() + 18.0, r.center().y), egui::Align2::LEFT_CENTER, "about a minute", ui::body(13.5), ui::alpha(ink, 0.6 * a));
+            let hint = motion::clamp01(motion::staged(&ctx, kid("ob-hint"), t0, d_hint, Feel::EMERGE));
+            fp.text(Pos2::new(r.right() + 18.0 - 8.0 * (1.0 - hint), r.center().y), egui::Align2::LEFT_CENTER, "about a minute", ui::body(13.5), ui::alpha(ink, 0.6 * hint));
         }
 
         // Paper: the step's content, sliding in from the side it came from.
@@ -447,8 +458,10 @@ impl App {
             let foot_h = 64.0;
             let body = Rect::from_min_max(Pos2::new(rect.left() + 40.0, field.bottom() + 24.0), Pos2::new(rect.right() - 40.0, rect.bottom() - foot_h));
             let body = if body.width() > 860.0 { Rect::from_center_size(body.center(), Vec2::new(860.0, body.height())) } else { body };
-            let px = motion::animate(&ctx, kid("ob-x"), 0.0, Feel::SMOOTH);
-            let pa = motion::clamp01(motion::animate(&ctx, kid("ob-a"), 1.0, Feel::SMOOTH));
+            let kp = motion::staged(&ctx, kid("ob-k-paper"), t0, 0.08, Feel::EMERGE);
+            let dir = ctx.data(|d| d.get_temp::<f32>(kid("ob-dir"))).unwrap_or(1.0);
+            let px = 40.0 * dir * (1.0 - kp);
+            let pa = motion::clamp01(kp * 1.4);
             ui.scope_builder(egui::UiBuilder::new().max_rect(body.translate(Vec2::new(px, 0.0))), |ui| {
                 ui.set_clip_rect(Rect::from_min_max(Pos2::new(rect.left(), field.bottom()), Pos2::new(rect.right(), rect.bottom() - foot_h)));
                 ui.multiply_opacity(pa);
@@ -499,13 +512,25 @@ impl App {
         self.window_chrome(ui, rect, maximized, ink);
     }
 
+    /// When the current onboarding step appeared (app time): its entrance is timed from here.
+    fn ob_t0(&self, ctx: &egui::Context) -> f64 {
+        let now = ctx.input(|i| i.time);
+        ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(kid("ob-t0"), || now))
+    }
+
     pub(crate) fn onboard_go(&mut self, ctx: &egui::Context, step: usize) {
         let dir = if step > self.onboard_step { 1.0 } else { -1.0 };
         self.onboard_shown = Instant::now();
         self.onboard_step = step.min(STEPS - 1);
-        motion::set(ctx, kid("ob-x"), 48.0 * dir);
-        motion::set(ctx, kid("ob-a"), 0.0);
-        motion::set(ctx, kid("ob-rise"), 24.0);
+        // Replay the step's entrance (see the choreography in `onboarding`).
+        ctx.data_mut(|d| {
+            d.insert_temp(kid("ob-t0"), ctx.input(|i| i.time));
+            d.insert_temp(kid("ob-dir"), dir);
+            d.insert_temp(kid("ob-went"), true);
+        });
+        for id in ["ob-k-title", "ob-k-sub", "ob-k-paper"] {
+            motion::set(ctx, kid(id), 0.0);
+        }
         if step == 1 {
             // Already working from .env: show it as connected.
             if self.form.provider.is_empty() {
