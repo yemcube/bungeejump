@@ -129,6 +129,19 @@ pub fn keyed(talk: u8, span: Option<TalkSpan>, start: Instant, end: Instant) -> 
     }
 }
 
+/// Hands-free mode hears everything: act only on what was clearly said to the computer. A
+/// command needs a fair score when the two readings disagreed; other sentences ("first
+/// profile") need a good, agreed reading of a few words, and not a question to someone else.
+/// While the speakers play (a video talking), both need more.
+pub fn hands_free_takes(heard: &Heard, text: &str, conf: f32, unsure: bool, playing: bool) -> bool {
+    let words = bj_voice::norm(text).split(' ').filter(|w| !w.is_empty()).count();
+    let (cmd_min, other_min) = if playing { (0.6, 0.7) } else { (0.45, 0.55) };
+    match heard {
+        Heard::Command(_) | Heard::WakeOnly => !(unsure && conf < cmd_min),
+        Heard::Other(_) => !unsure && conf >= other_min && (2..=16).contains(&words) && !text.trim_end().ends_with('?'),
+    }
+}
+
 /// How long an open question waits for a spoken or typed answer.
 pub const FOLLOW_SECS: u64 = 30;
 
@@ -936,6 +949,15 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                         continue;
                     }
                 }
+                // Hands-free (or always-on) hears the room: noise read as words, other people, a
+                // video. Only what was clearly said to the computer goes on.
+                let held = keyed && shared.talk.load(Ordering::SeqCst) != TALK_FREE;
+                let unsure = matches!(t.check, Check::Unsure { .. });
+                let playing = t.speakers != bj_voice::echo::Speakers::Quiet;
+                if !held && !hands_free_takes(&t.heard, &t.text, t.conf, unsure, playing) {
+                    diary::write("dropped", json!({ "why": "unclear", "speakers": playing, "sure": (t.conf as f64 * 100.0).round() / 100.0 }));
+                    continue;
+                }
                 let key_only = shared.key_only.load(Ordering::SeqCst);
                 if shared.wake_now.swap(false, Ordering::SeqCst) {
                     follow_until = Some(Instant::now() + Duration::from_secs(8));
@@ -1210,6 +1232,24 @@ pub fn spawn_talk(shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hands_free_drops_noise_and_chatter() {
+        let cmd = |t: &str| Heard::Command(t.to_lowercase());
+        let other = |t: &str| Heard::Other(t.to_lowercase());
+        assert!(hands_free_takes(&cmd("New tab"), "New Tab.", 0.44, false, false));
+        assert!(hands_free_takes(&cmd("Go back"), "Go back.", 0.48, false, false));
+        assert!(!hands_free_takes(&cmd("zoom"), "Zoom.", 0.39, true, false));
+        assert!(hands_free_takes(&other("first profile"), "First profile.", 0.6, false, false));
+        assert!(!hands_free_takes(&other("pass profile"), "Pass profile.", 0.63, true, false));
+        assert!(!hands_free_takes(&other("what happened buddy"), "Hi! What happened, buddy?", 0.63, false, false));
+        assert!(!hands_free_takes(&other("lovely"), "Lovely.", 0.49, false, false));
+        assert!(!hands_free_takes(&other("what"), "What?", 0.66, false, false));
+        // A video playing: an unsure command needs a better score, chatter a much better one.
+        assert!(!hands_free_takes(&cmd("go on"), "Go on.", 0.56, true, true));
+        assert!(hands_free_takes(&cmd("open youtube"), "Open YouTube.", 0.92, false, true));
+        assert!(!hands_free_takes(&other("i need it"), "I need it.", 0.64, false, true));
+    }
 
     #[test]
     fn speech_counts_only_while_the_key_is_used() {

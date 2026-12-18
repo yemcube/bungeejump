@@ -9,9 +9,10 @@
 //! The protocol is one line per message, fields separated by tabs (text escaped):
 //! - child to parent: `R mic model gpu neural` once ready, `E message` if it cannot start,
 //!   `S level speech thinking dead lost` about 30 times a second, `P text` when the live caption
-//!   changes, `T kind heard text conf check alt latency_ms whisper_ms audio_ms` per sentence.
+//!   changes, `T kind heard text conf check alt latency_ms whisper_ms audio_ms unsure speakers` per sentence.
 //! - parent to child: `M1` / `M0` (mute on / off). The child exits when its input closes.
 
+use crate::echo::Speakers;
 use crate::{Check, Heard, ListenOptions, Listener, Transcript, VadConfig, WakeMode};
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::{BufRead, BufReader, Write};
@@ -177,7 +178,7 @@ pub fn serve(args: &[String]) -> ! {
                 Check::Unsure { alt } => ("U", alt.as_deref()),
             };
             say(format!(
-                "T\t{kind}\t{}\t{}\t{}\t{check}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "T\t{kind}\t{}\t{}\t{}\t{check}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 esc(heard),
                 esc(&t.text),
                 t.conf,
@@ -186,7 +187,12 @@ pub fn serve(args: &[String]) -> ! {
                 t.latency.as_millis(),
                 t.whisper.as_millis(),
                 t.audio_ms,
-                esc(&t.unsure.join(" "))
+                esc(&t.unsure.join(" ")),
+                match t.speakers {
+                    Speakers::Quiet => "Q",
+                    Speakers::Playing => "P",
+                    Speakers::Only => "O",
+                }
             ));
         }
     }
@@ -230,6 +236,11 @@ fn parse_transcript(f: &[&str]) -> Option<Transcript> {
         whisper: Duration::from_millis(f[8].parse().ok()?),
         audio_ms: f[9].parse().ok()?,
         unsure: f.get(10).map(|u| unesc(u).split(' ').filter(|w| !w.is_empty()).map(String::from).collect()).unwrap_or_default(),
+        speakers: match f.get(11) {
+            Some(&"P") => Speakers::Playing,
+            Some(&"O") => Speakers::Only,
+            _ => Speakers::Quiet,
+        },
     })
 }
 
@@ -359,6 +370,7 @@ impl Listener {
             hold,
             context,
             _stream: None,
+            _play: None,
             _worker: Some(worker),
         })
     }

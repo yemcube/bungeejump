@@ -199,6 +199,35 @@ with "@" are left out. Set `BJ_VOICE_NO_CONTEXT=1` to turn it off.
 | 12.7 | Words not on the screen ("scroll down a bit", "play Arijit Singh on Spotify" in Gmail) | Unchanged: not pulled toward the screen's words | |
 | 12.8 | Silence, hiss, room noise | Nothing | Nothing (no made-up words) |
 
+## 13. Noise, other voices and the computer's own sound
+
+On noise, Whisper does not stay quiet: it repeats the hint sentences it is given ("Play Arijit
+Singh", "Set volume to 30"), says one word twice ("Click. Click."), or adds a video's ending
+("Thank you.", "See you next time", "Link in the description"). In hands-free mode each of those
+ran as a request. Now:
+
+- Those video endings are cut from what was heard ("Zoom. See you next time." -> "Zoom.").
+- A reading that copies the hints or repeats itself is dropped when the two decodes disagree and
+  one word was a near guess (probability under 0.1). A clear "Set volume to 30" still works.
+- A sentence Whisper starts in lower case ("and search bar.", "on top of the page.") with a low
+  score is noise taken for the middle of a sentence: dropped.
+- Hands-free only acts on a clear command, or on another sentence read well and agreed by both
+  decodes ("first profile"), and never on a question to someone else ("What happened?").
+- The speakers: bungeejump records how loud the speakers are (Windows loopback, loudness only, no
+  sound is kept) and compares it with the microphone, 20 ms at a time. Sound that rises and falls
+  with what was played, and nothing more, is the video or music, not you: ignored, and no live
+  captions for it. You speaking over it is still heard; while something plays, hands-free needs a
+  clearer command. `BJ_VOICE_NO_ECHO=1` turns this off.
+
+| # | Case | Before | Now |
+|---|---|---|---|
+| 13.1 | 16 noise clips (typing, fan and hum, music, breath), no screen context | 14 made-up sentences | 1 ("Go to Amma.", unsure: the app asks) |
+| 13.2 | The same with a YouTube page as screen context | 13 | 0 |
+| 13.3 | 64 s of that noise through the live microphone path, wake-word mode | 3 sentences, one ran ("Open Swiggy, Zomato…") | 2 ignored sentences, nothing ran |
+| 13.4 | A video's speech heard through the room (echo 100-250 ms late) | Read as speech | Ignored (6/6) |
+| 13.5 | You talking over that video | Heard | Heard (5/6 when your voice is at least as loud as the video at the mic; 0/3 when much quieter) |
+| 13.6 | The voice and screen-context tests | 113/114, context 52/66 | Unchanged |
+
 ## Known limits
 
 - Website tasks with several steps work but are often slow (5-20 s): the AI sometimes adds a check
@@ -208,6 +237,10 @@ with "@" are left out. Set `BJ_VOICE_NO_CONTEXT=1` to turn it off.
 - Screen context can also tip a noisy, unclear sentence the wrong way: in 1 of 114 clips (a noisy
   one) it became a wrong command instead of a question.
 
+- Speaking much more quietly than a video playing on the speakers can get your sentence taken for
+  the video. Turn it down, use headphones, or hold the talk key (held speech is always heard).
+- Real speech from other people in the room ("let's go") is still speech; hands-free acts on it if
+  it is a clear command. Use the wake word or the talk key in a busy room.
 - Very noisy rooms or mumbled brand names can still be misheard. Those sentences are marked unsure,
   and the app asks "Did you say…?" before acting. A headset microphone helps most.
 - A larger speech model would hear accents and brand names better, at about a quarter-second more

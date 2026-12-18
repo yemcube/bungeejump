@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperVadContext, WhisperVadContextParams};
 
+pub mod echo;
 pub mod tts;
 pub mod worker;
 
@@ -305,6 +306,88 @@ pub fn is_noise(text: &str) -> bool {
         || ["thank you", "thanks for watching", "thank you for watching", "you", "bye", "so", "okay", "uh", "um", "hmm", "oh",
             "please subscribe", "subtitles by the amara org community", "thank you very much"]
             .contains(&n.as_str())
+}
+
+/// Sentences Whisper makes up from noise, music or nothing at all: the ends of the videos it
+/// learned from ("Thank you.", "See you next time.", "Link in the description.").
+fn made_up_sentence(n: &str) -> bool {
+    const WHOLE: &[&str] = &["thank you", "thank you so much", "thank you very much", "thanks", "thanks for watching", "thank you for watching",
+        "thank you for listening", "bye", "bye bye", "goodbye", "you", "so", "okay", "oh", "uh", "um", "hmm", "the end", "see you", "see you guys",
+        "see you later", "see you soon", "peace", "cheers", "amen", "music", "applause", "laughter", "silence", "ha ha", "haha", "ha ha ha"];
+    const PART: &[&str] = &["thanks for watching", "thank you for watching", "see you next time", "see you in the next", "i'll see you", "see you guys",
+        "in the description", "to the link to", "please subscribe", "like and subscribe", "don't forget to subscribe",
+        "subscribe to my", "subscribe to the channel", "for more information", "subtitles by", "captions by", "transcribed by", "amara org",
+        "thank you for your attention", "in the next one", "copyright", "broadcasting corporation", "all rights reserved", "www.", "hit the bell", "thank you so much for watching"];
+    let mut n = n.trim();
+    // "So, thank you so much." / "And I'll see you next time."
+    while let Some(r) = ["so ", "and ", "okay ", "ok ", "oh ", "well ", "alright ", "all right "].iter().find_map(|f| n.strip_prefix(f)) {
+        n = r;
+    }
+    n.is_empty() || WHOLE.contains(&n) || PART.iter().any(|p| n.contains(p)) || n.starts_with("thank you") && n.split(' ').count() <= 6
+}
+
+/// "Zoom. See you next time." -> "Zoom.": leave out the made-up sentences. Empty when nothing
+/// else was heard.
+pub fn drop_made_up(text: &str) -> String {
+    let mut out: Vec<&str> = vec![];
+    let mut start = 0;
+    let b = text.as_bytes();
+    for (i, c) in text.char_indices() {
+        let end = matches!(c, '.' | '!' | '?') && (i + 1 >= b.len() || b[i + 1] == b' ');
+        if end || i + c.len_utf8() >= text.len() {
+            let piece = &text[start..i + c.len_utf8()];
+            if !made_up_sentence(&norm(piece)) {
+                out.push(piece.trim());
+            }
+            start = i + c.len_utf8();
+        }
+    }
+    out.join(" ")
+}
+
+/// Noise read as words copies the prompt's hints ("Set volume to 30.", "Open Swigy.") or says one
+/// short sentence twice ("Click. Click."), and has a word the model all but made up (`min_p`).
+pub fn made_up_reading(text: &str, prompt: &str, min_p: f32) -> bool {
+    if min_p >= 0.1 {
+        return false;
+    }
+    let n = norm(text);
+    let words: Vec<&str> = n.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return true;
+    }
+    // "click click", "set volume set volume"
+    let half = words.len() / 2;
+    let twice = words.len() % 2 == 0 && half <= 3 && words[..half] == words[half..];
+    // Nearly every word is one of the prompt's (allowing one wrong letter): a copy of the hints.
+    let hints: std::collections::HashSet<String> = norm(prompt).split(' ').map(String::from).collect();
+    let near = |w: &str| hints.contains(w) || w.len() >= 4 && hints.iter().any(|h| h.len() + 1 >= w.len() && w.len() + 1 >= h.len() && edit1(w, h));
+    let hits = words.iter().filter(|w| near(w)).count();
+    let copied = words.len() <= 14 && hits * 4 >= words.len() * 3;
+    twice || copied
+}
+
+/// Are `a` and `b` at most one edit (insert, delete, change) apart?
+fn edit1(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if l.len() - s.len() > 1 {
+        return false;
+    }
+    let i = s.iter().zip(&l).take_while(|(x, y)| x == y).count();
+    if s.len() == l.len() {
+        s[i..].iter().skip(1).eq(l[i..].iter().skip(1))
+    } else {
+        s[i..] == l[i + 1..]
+    }
+}
+
+/// Whisper opens a sentence in lower case when it takes the sound for the middle of one
+/// ("and search bar.", "on top of the page."): with a low score, that is noise read as words.
+pub fn noise_fragment(text: &str, conf: f32) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    let lower = first.chars().any(|c| c.is_alphabetic()) && first.chars().all(|c| !c.is_uppercase());
+    lower && conf < 0.6
 }
 
 /// A run of dotted numbers ("0.1.0", "1.0.0.1.0.1"): what Whisper loops on once a version or
@@ -639,7 +722,7 @@ impl Transcriber {
         let min_p = ps.iter().copied().fold(1.0f32, f32::min);
         let mut unsure = unsure_words(&text, &toks, skip_to);
         unsure.retain(|w| !w.split('-').any(dotted_number));
-        Ok(Recog { text: collapse_repeats(&drop_number_runs(text.trim())), conf, min_p: if n == 0 { 0.0 } else { min_p }, no_speech: nsp, unsure })
+        Ok(Recog { text: drop_made_up(&collapse_repeats(&drop_number_runs(text.trim()))), conf, min_p: if n == 0 { 0.0 } else { min_p }, no_speech: nsp, unsure })
     }
 }
 
@@ -685,6 +768,16 @@ pub struct Utterance {
     pub cut: Instant,
     /// How much of it the detector judged to be speech.
     pub speech_ms: u32,
+    /// Whether the computer's speakers were playing meanwhile (see [`echo`]).
+    pub speakers: echo::Speakers,
+}
+
+impl Utterance {
+    /// When it started: its audio ends ~150 ms after the last speech.
+    pub fn started(&self) -> Instant {
+        let dur = Duration::from_millis((self.audio.len() * 1000 / RATE) as u64);
+        (self.ended + Duration::from_millis(150)).checked_sub(dur).unwrap_or(self.ended)
+    }
 }
 
 #[derive(Clone)]
@@ -758,7 +851,7 @@ impl Segmenter {
         self.speech_run = 0;
         self.silence_run = 0;
         let speech_ms = self.speech_frames * FRAME_MS;
-        ((audio.len() * 1000 / RATE) as u32 >= self.cfg.min_ms && speech_ms >= 160).then(|| Utterance { audio, ended: self.last_speech, cut: Instant::now(), speech_ms })
+        ((audio.len() * 1000 / RATE) as u32 >= self.cfg.min_ms && speech_ms >= 160).then(|| Utterance { audio, ended: self.last_speech, cut: Instant::now(), speech_ms, speakers: Default::default() })
     }
 
     /// The utterance heard so far (while in speech), for live captions.
@@ -836,7 +929,7 @@ impl Segmenter {
                         self.speech_run = 0;
                         let speech_ms = self.speech_frames * FRAME_MS;
                         if (audio.len() * 1000 / RATE) as u32 >= self.cfg.min_ms && speech_ms >= 160 {
-                            out.push(Utterance { audio, ended: self.last_speech, cut: Instant::now(), speech_ms });
+                            out.push(Utterance { audio, ended: self.last_speech, cut: Instant::now(), speech_ms, speakers: Default::default() });
                         }
                     }
                 }
@@ -919,6 +1012,40 @@ pub fn open_mic(name: Option<&str>, tx: Sender<Vec<f32>>, mute: Arc<AtomicBool>,
     };
     stream.play().context("start microphone")?;
     Ok((stream, label))
+}
+
+/// Record what the speakers play; None where that is not available (it is only a hint).
+fn open_speakers(played: Arc<Mutex<echo::Played>>) -> Option<cpal::Stream> {
+    #[cfg(windows)]
+    match echo::open_loopback(played) {
+        Ok(s) => return Some(s),
+        Err(e) => eprintln!("[voice] cannot hear the speakers ({e:#}): sound from them may be taken for speech"),
+    }
+    #[cfg(not(windows))]
+    let _ = played;
+    None
+}
+
+/// Test speakers (`BJ_PLAY_FILE=clip.wav`): as if the clip played on the speakers, in step with
+/// [`file_mic`] (the clip, then 2 s of silence, again and again).
+fn file_speakers(path: &Path, played: Arc<Mutex<echo::Played>>) -> Result<()> {
+    let clip = read_wav(path)?;
+    std::thread::Builder::new().name("bj-file-speakers".into()).spawn(move || {
+        let mut next = Instant::now();
+        loop {
+            for chunk in clip.chunks(FRAME) {
+                let dur = Duration::from_micros((chunk.len() as u64 * 1_000_000) / RATE as u64);
+                next += dur;
+                if let Some(d) = next.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(d);
+                }
+                let power = chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len().max(1) as f32;
+                played.lock().unwrap().push(Instant::now(), dur, power);
+            }
+            next += Duration::from_secs(2);
+        }
+    })?;
+    Ok(())
 }
 
 /// Test input (`BJ_MIC_FILE=clip.wav`): plays the clip in real time, then 2 s of silence, again
@@ -1105,6 +1232,8 @@ pub struct Transcript {
     pub audio_ms: u32,
     /// Words the recognizer was unsure of (see [`Recog::unsure`]).
     pub unsure: Vec<String>,
+    /// The speakers were playing while it was said (a video, music): it may be their sound.
+    pub speakers: echo::Speakers,
 }
 
 #[derive(Clone)]
@@ -1139,7 +1268,7 @@ pub fn recognize(tr: &mut Transcriber, audio: &[f32], verify_below: f32) -> Resu
     // greedy decoding as the cross-check.
     let first_beam = tr.gpu;
     let r = tr.transcribe(audio, first_beam)?;
-    if is_noise(&r.text) || r.no_speech > 0.85 && r.conf < 0.6 {
+    if is_noise(&r.text) || r.no_speech > 0.85 && r.conf < 0.6 || noise_fragment(&r.text, r.conf) {
         return Ok(None);
     }
     let words = norm(&r.text).split(' ').count();
@@ -1148,12 +1277,15 @@ pub fn recognize(tr: &mut Transcriber, audio: &[f32], verify_below: f32) -> Resu
     }
     let b = tr.transcribe(audio, !first_beam)?;
     if canonical(&b.text) == canonical(&r.text) {
+        if made_up_reading(&r.text, &tr.prompt, r.min_p.max(b.min_p)) {
+            return Ok(None);
+        }
         let conf = r.conf.max(b.conf);
         return Ok(Some((Recog { conf, ..r }, Check::Confirmed)));
     }
     // Disagreement: keep the reading the model is surer of; the user confirms it.
     let (best, other) = if b.conf > r.conf { (b, r) } else { (r, b) };
-    if is_noise(&best.text) {
+    if is_noise(&best.text) || noise_fragment(&best.text, best.conf.max(other.conf)) || made_up_reading(&best.text, &tr.prompt, best.min_p) {
         return Ok(None);
     }
     let mut best = best;
@@ -1198,6 +1330,8 @@ pub struct Listener {
     /// with its spelling hints, so words that fit the moment come out right.
     pub context: Arc<std::sync::Mutex<String>>,
     _stream: Option<cpal::Stream>,
+    /// Records what the speakers play (see [`echo`]).
+    _play: Option<cpal::Stream>,
     _worker: Option<worker::Worker>,
 }
 
@@ -1243,6 +1377,16 @@ impl Listener {
                 (Some(s), l)
             }
         };
+        // What the speakers play, to tell their sound from the user's voice.
+        let played: Arc<Mutex<echo::Played>> = Default::default();
+        let play = match std::env::var("BJ_PLAY_FILE") {
+            Ok(f) => {
+                file_speakers(Path::new(&f), played.clone())?;
+                None
+            }
+            Err(_) if std::env::var_os("BJ_VOICE_NO_ECHO").is_some() || std::env::var_os("BJ_MIC_FILE").is_some() => None,
+            Err(_) => open_speakers(played.clone()),
+        };
         let (ttx, trx) = std::sync::mpsc::channel::<Transcript>();
         let (utx, urx) = std::sync::mpsc::channel::<Job>();
         let partial = Arc::new(std::sync::Mutex::new(String::new()));
@@ -1256,8 +1400,18 @@ impl Listener {
         let vcfg = opts.vad.clone();
         let hold = Arc::new(AtomicBool::new(false));
         let hd = hold.clone();
+        let pl = played.clone();
         std::thread::spawn(move || {
             let mut seg = Segmenter::new(vcfg, vad);
+            // The speakers' sound alone is dropped; otherwise the transcript says they played.
+            let judge = |mut u: Utterance| -> Option<Utterance> {
+                u.speakers = echo::judge_audio(&pl.lock().unwrap(), &u.audio, u.started());
+                if u.speakers == echo::Speakers::Only {
+                    eprintln!("[voice] sound from the speakers, not a voice: ignored");
+                    return None;
+                }
+                Some(u)
+            };
             let mut n = 0u64;
             let mut zero_since: Option<Instant> = None;
             let (mut sentence, mut sent_len, mut was_speech) = (0u64, 0usize, false);
@@ -1266,7 +1420,9 @@ impl Listener {
                 let let_go = seg.hold && !h;
                 seg.hold = h;
                 for u in seg.push(&chunk) {
-                    let _ = utx.send(Job::Final(u));
+                    if let Some(u) = judge(u) {
+                        let _ = utx.send(Job::Final(u));
+                    }
                 }
                 if let_go {
                     if let Some(u) = seg.cut() {
@@ -1284,6 +1440,10 @@ impl Listener {
                     if let Some(a) = seg.partial() {
                         if a.len() >= RATE * 7 / 10 && a.len() >= sent_len + RATE * 6 / 10 {
                             sent_len = a.len();
+                            let from = Instant::now().checked_sub(Duration::from_millis((a.len() * 1000 / RATE) as u64)).unwrap_or_else(Instant::now);
+                            if echo::judge_audio(&pl.lock().unwrap(), a, from) == echo::Speakers::Only {
+                                continue; // no captions for a video's sound
+                            }
                             let _ = utx.send(Job::Partial(a.to_vec(), sentence));
                         }
                     }
@@ -1371,10 +1531,11 @@ impl Listener {
                     whisper: t0.elapsed(),
                     audio_ms: (u.audio.len() * 1000 / RATE) as u32,
                     unsure: r.unsure,
+                    speakers: u.speakers,
                 });
             }
         });
-        Ok(Listener { rx: trx, lost, crashed: Arc::new(AtomicBool::new(false)), mute, mic: label, level, speech, dead, neural, model: model_name, gpu, thinking, partial, hold, context, _stream: stream, _worker: None })
+        Ok(Listener { rx: trx, lost, crashed: Arc::new(AtomicBool::new(false)), mute, mic: label, level, speech, dead, neural, model: model_name, gpu, thinking, partial, hold, context, _stream: stream, _play: play, _worker: None })
     }
 }
 
@@ -1412,6 +1573,36 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn noise_copying_the_hints_is_left_out() {
+        let p = DEFAULT_PROMPT;
+        assert!(made_up_reading("Set volume to 30.", p, 0.02));
+        assert!(made_up_reading("Open Swigy.", p, 0.07));
+        assert!(made_up_reading("Click. Click.", p, 0.03));
+        assert!(made_up_reading("Set volume. Set volume.", p, 0.01));
+        assert!(made_up_reading("Set volume to 30. Open Swiggy, Zomato, Notion, Spotify, e-mail.", p, 0.02));
+        assert!(!made_up_reading("Set volume to 30.", p, 0.4), "a clear reading stays");
+        assert!(!made_up_reading("Open the first profile.", p, 0.05), "not all hint words");
+        assert!(edit1("swigy", "swiggy") && edit1("cat", "cut") && !edit1("cat", "dog") && edit1("a", "a"));
+    }
+
+    #[test]
+    fn made_up_sentences_are_left_out() {
+        assert_eq!(drop_made_up("Zoom. See you next time."), "Zoom.");
+        assert_eq!(drop_made_up("and search bar. Thank you."), "and search bar.");
+        assert_eq!(drop_made_up("Hi, everyone. Thank you. Thank you."), "Hi, everyone.");
+        assert_eq!(drop_made_up("So, thank you so much. Thank you so much."), "");
+        assert_eq!(drop_made_up("For more information. Thank you."), "");
+        assert_eq!(drop_made_up("And I'll see you in the next one."), "");
+        assert_eq!(drop_made_up("Like this video."), "Like this video.");
+        assert_eq!(drop_made_up("Open the link in the email."), "Open the link in the email.");
+        assert_eq!(drop_made_up("Subscribe to this channel."), "Subscribe to this channel.");
+        assert_eq!(drop_made_up("Open Chrome"), "Open Chrome");
+        assert_eq!(drop_made_up("Set volume to 2.5 please."), "Set volume to 2.5 please.");
+        assert!(noise_fragment("and edit it out.", 0.32) && noise_fragment("on top of the page.", 0.39));
+        assert!(!noise_fragment("Open Chrome.", 0.3) && !noise_fragment("iPhone settings", 0.3) && !noise_fragment("open chrome", 0.8));
+    }
+
     #[test]
     fn numbers_do_not_leak_into_hearing() {
         assert_eq!(drop_number_runs("Open Chrome-0.1.0-1.0.0.1.0.1.0.0.1.0.1"), "Open Chrome");
