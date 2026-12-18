@@ -382,8 +382,8 @@ pub fn hearing_context(p: &mut dyn Platform, front: Option<&WindowInfo>, said: &
     let mut parts = vec![];
     if let Some(w) = front {
         let title = w.title.rsplit_once(" - ").map(|(a, b)| if b.contains("Chrome") || b.contains("Edge") || b.contains("Firefox") || b.contains("Brave") { a } else { w.title.as_str() }).unwrap_or(&w.title);
-        if !title.trim().is_empty() {
-            parts.push(format!("Window: {}.", title.trim()));
+        if let Some(t) = bj_voice::context_item(title) {
+            parts.push(format!("Window: {t}."));
         }
         if let Ok(snap) = p.snapshot(w) {
             const ROLES: &[&str] = &["button", "hyperlink", "tabitem", "listitem", "menuitem", "treeitem", "combobox", "checkbox", "radiobutton", "dataitem", "splitbutton", "edit"];
@@ -399,8 +399,9 @@ pub fn hearing_context(p: &mut dyn Platform, front: Option<&WindowInfo>, said: &
                 if !(2..=32).contains(&len) || name.contains('@') || SKIP.contains(&name.to_lowercase().as_str()) {
                     continue;
                 }
+                let Some(name) = bj_voice::context_item(name) else { continue };
                 if seen.insert(name.to_lowercase()) {
-                    words.push(name.to_string());
+                    words.push(name);
                 }
                 if words.len() >= 30 {
                     break;
@@ -411,6 +412,7 @@ pub fn hearing_context(p: &mut dyn Platform, front: Option<&WindowInfo>, said: &
             }
         }
     }
+    let said: Vec<String> = said.iter().filter_map(|s| bj_voice::context_item(s)).collect();
     if !said.is_empty() {
         parts.push(format!("Said before: {}.", said.join(". ")));
     }

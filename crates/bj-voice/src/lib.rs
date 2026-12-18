@@ -307,6 +307,53 @@ pub fn is_noise(text: &str) -> bool {
             .contains(&n.as_str())
 }
 
+/// A run of dotted numbers ("0.1.0", "1.0.0.1.0.1"): what Whisper loops on once a version or
+/// address was in its prompt. Nobody says a command that way.
+fn dotted_number(s: &str) -> bool {
+    let s = s.trim_end_matches(['.', ',', '?', '!', ';', ':']);
+    s.matches('.').count() >= 2 && s.chars().all(|c| c.is_ascii_digit() || c == '.') && s.chars().any(|c| c.is_ascii_digit())
+}
+
+/// "Open Chrome-0.1.0-1.0.0.1.0.1" -> "Open Chrome": leave out dotted-number runs, alone or
+/// hyphened onto a word.
+pub fn drop_number_runs(text: &str) -> String {
+    let mut out: Vec<String> = vec![];
+    for tok in text.split_whitespace() {
+        if !tok.chars().any(|c| c.is_ascii_digit()) {
+            out.push(tok.to_string());
+            continue;
+        }
+        let kept: Vec<&str> = tok.split('-').filter(|p| !dotted_number(p)).collect();
+        let t = kept.join("-");
+        if !t.trim_matches(['-', '.', ',']).is_empty() {
+            out.push(t);
+        }
+    }
+    out.join(" ")
+}
+
+/// One item of the hearing context (a window title, a button's name, an earlier request) with
+/// what would mislead Whisper left out: words with digits ("bungeejump-0.1.0-win64": it then
+/// hears numbers everywhere), paths and file extensions. None when nothing is left.
+pub fn context_item(s: &str) -> Option<String> {
+    let mut words = vec![];
+    for w in s.split_whitespace() {
+        if w.chars().any(|c| c.is_ascii_digit() || matches!(c, '_' | '\\' | '/' | '=' | '#' | '%')) {
+            continue;
+        }
+        let mut w = w;
+        if let Some((stem, ext)) = w.rsplit_once('.') {
+            if !stem.is_empty() && (2..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_lowercase()) {
+                w = stem;
+            }
+        }
+        words.push(w);
+    }
+    let t = words.join(" ");
+    let t = t.trim_matches(|c: char| !c.is_alphanumeric());
+    (t.chars().filter(|c| c.is_alphabetic()).count() >= 2).then(|| t.to_string())
+}
+
 /// "Stop. Stop. Stop. Stop." -> "Stop. Stop." (decoding loops repeat a phrase many times).
 pub fn collapse_repeats(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -475,7 +522,8 @@ fn check_memory(model: &Path) -> Result<()> {
 /// The Whisper prompt: the spelling hints, then the moment's context last (the end of the
 /// "previous text" weighs most). The context is cut to keep the prompt within Whisper's limit.
 pub fn with_context(base: &str, ctx: &str) -> String {
-    let ctx = ctx.trim();
+    let ctx = drop_number_runs(ctx.trim());
+    let ctx = ctx.as_str();
     if ctx.is_empty() {
         return base.to_string();
     }
@@ -589,8 +637,9 @@ impl Transcriber {
         let n = ps.len();
         let conf = if n == 0 { 0.0 } else { ps.iter().sum::<f32>() / n as f32 };
         let min_p = ps.iter().copied().fold(1.0f32, f32::min);
-        let unsure = unsure_words(&text, &toks, skip_to);
-        Ok(Recog { text: collapse_repeats(text.trim()), conf, min_p: if n == 0 { 0.0 } else { min_p }, no_speech: nsp, unsure })
+        let mut unsure = unsure_words(&text, &toks, skip_to);
+        unsure.retain(|w| !w.split('-').any(dotted_number));
+        Ok(Recog { text: collapse_repeats(&drop_number_runs(text.trim())), conf, min_p: if n == 0 { 0.0 } else { min_p }, no_speech: nsp, unsure })
     }
 }
 
@@ -1363,6 +1412,20 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numbers_do_not_leak_into_hearing() {
+        assert_eq!(drop_number_runs("Open Chrome-0.1.0-1.0.0.1.0.1.0.0.1.0.1"), "Open Chrome");
+        assert_eq!(drop_number_runs("open upfavor 0.1.1.1.1.1.1.1"), "open upfavor");
+        assert_eq!(drop_number_runs("Set volume to 30."), "Set volume to 30.");
+        assert_eq!(drop_number_runs("Zoom to 1.5 times"), "Zoom to 1.5 times");
+        assert_eq!(context_item("bungeejump-0.1.0-win64"), None);
+        assert_eq!(context_item("SHA256SUMS.txt"), None);
+        assert_eq!(context_item("README.md").as_deref(), Some("README"));
+        assert_eq!(context_item("Inbox (3)").as_deref(), Some("Inbox"));
+        assert_eq!(context_item("Row Charlie").as_deref(), Some("Row Charlie"));
+        assert!(!with_context("Base.", "Window: app 0.1.0.").contains("0.1"));
+    }
+
     #[test]
     fn screen_context_goes_last_and_is_cut() {
         assert_eq!(with_context("Open Chrome.", "  "), "Open Chrome.");
