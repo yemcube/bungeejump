@@ -46,7 +46,8 @@ static T_SUBMIT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 /// Watchdog (review C8): a run that outlives its budget is stopped hard, whatever it is stuck on.
 fn watchdog(budget: Duration) {
     std::thread::spawn(move || {
-        std::thread::sleep(budget + Duration::from_secs(15));
+        // A task in stages may take twice the budget (see bj_exec PLAN_MAX_CALLS).
+        std::thread::sleep(budget * 2 + Duration::from_secs(15));
         eprintln!("error: watchdog: the run exceeded its time budget; stopping the process");
         std::process::exit(3);
     });
@@ -296,6 +297,19 @@ fn real_main() -> Result<()> {
                         s.input_tokens, s.cache_read, s.cache_write, s.output_tokens),
                     bj_brain::PlanEvent::Failed(e) => bail!("planner failed: {e}"),
                 }
+            }
+        }
+        // Tests: several requests in one process (" ;; " between them), as the app runs them one
+        // after another; "undo" and "open it again" need the earlier ones.
+        _ if as_app && args.join(" ").contains(" ;; ") => {
+            let all = args.join(" ");
+            watchdog(opts.max_time);
+            let planner = bj_brain::planner_from_env().ok();
+            for (k, intent) in all.split(" ;; ").enumerate() {
+                let t0 = std::time::Instant::now();
+                let (out, route) = bj_exec::run_command(p.as_mut(), intent.trim(), t0, planner.clone(), confirm_on_console(), None, opts.clone())?;
+                eprintln!("[{k}] {} -> {out:?} ({route}, {:.0} ms)", intent.trim(), t0.elapsed().as_secs_f64() * 1e3);
+                std::thread::sleep(std::time::Duration::from_millis(700));
             }
         }
         _ if as_app => {

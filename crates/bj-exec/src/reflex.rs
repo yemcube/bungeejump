@@ -46,6 +46,52 @@ pub enum Reflex {
     Forget(String),
     /// "What do you know about me?"
     Recall,
+    /// Undo, reopen, redo or repeat an earlier request (see `crate::undo`).
+    History(Hist),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hist {
+    /// "undo", "undo the last two things": put back what the last N requests did.
+    Undo(u32),
+    /// "open it again", "bring it back", "reopen the window": the last thing closed or hidden.
+    Reopen,
+    /// "redo": run the last undone request again.
+    Redo,
+    /// "do it again", "repeat that": run the last request again.
+    Again,
+}
+
+/// Undo / reopen / redo / again phrases.
+fn history(s: &str) -> Option<Reflex> {
+    let s = s.trim_start_matches("can you ").trim_start_matches("could you ").trim_start_matches("now ").trim();
+    let n = |w: &str| -> Option<u32> {
+        Some(match w {
+            "two" | "2" | "twice" => 2,
+            "three" | "3" => 3,
+            "four" | "4" => 4,
+            "five" | "5" => 5,
+            _ => return None,
+        })
+    };
+    const THING: &str = r"(?:things?|tasks?|steps?|actions?|changes?|ones?|requests?|commands?)";
+    let undo = re(&format!(
+        r"^(?:undo|revert|reverse|take back|put back)(?:\s+(?:it|this|that|everything|all that|that change|what you (?:just )?did|the last {THING}|(?:the\s+)?last (\w+) {THING}|(twice|two times|three times|(\w+) times)))?(?:\s+(?:please|again))?$"
+    ));
+    if let Some(c) = undo.captures(s) {
+        let times = [c.get(1), c.get(2), c.get(3)].into_iter().flatten().find_map(|m| n(m.as_str().trim_end_matches(" times"))).unwrap_or(1);
+        return Some(Reflex::History(Hist::Undo(times)));
+    }
+    if re(r"^restore\s+(?:the (?:one|window|app) i (?:just )?closed|what (?:i|you) (?:just )?closed)$|^(?:re-?open|bring back|get back)(?:\s+(?:it|that|this|them|the (?:window|app|application|program)|the last (?:one|window|app)|the (?:one|window|app) i (?:just )?closed|what (?:i|you) (?:just )?closed))?(?:\s+again)?$|^(?:open|bring|get|show)\s+(?:it|that|this|them|the (?:window|app|application|last one))\s+(?:again|back)(?:\s+again)?$|^(?:re-?open|open)\s+(?:it|that|the window)\s+again$").is_match(s) {
+        return Some(Reflex::History(Hist::Reopen));
+    }
+    if re(r"^redo(?:\s+(?:it|this|that|the last (?:one|thing|step)))?$").is_match(s) {
+        return Some(Reflex::History(Hist::Redo));
+    }
+    if re(&format!(r"^(?:(?:do|try)\s+(?:it|that|this|the same(?:\s+thing)?)\s+again|again|once more|one more time|same again|repeat(?:\s+(?:it|that|this|the last {THING}))?|do the same(?:\s+thing)?(?:\s+again)?)$")).is_match(s) {
+        return Some(Reflex::History(Hist::Again));
+    }
+    None
 }
 
 /// The part of the screen a phrase names ("the top left corner", "left half", "a quarter of the screen").
@@ -579,7 +625,7 @@ fn pats() -> &'static Patterns {
         play: re(r"^(?:play|pause|resume|play/pause|play pause|toggle playback|stop the music)(?:\s+(?:the\s+)?(?:music|media|song|track|playback))?$"),
         next: re(r"^(?:next|skip)(?:\s+(?:the\s+)?(?:track|song))?$|^skip (?:this )?(?:track|song)$|^play (?:the )?next (?:track|song)$"),
         prev: re(r"^(?:previous|prev|last|back)(?:\s+(?:the\s+)?(?:track|song))?$|^play (?:the )?previous (?:track|song)$"),
-        window: re(r"^(minimi[sz]e|maximi[sz]e|restore)(?:\s+(?:this|the|current|that))?(?:\s+window)?$"),
+        window: re(r"^(minimi[sz]e|maximi[sz]e|restore)(?:\s+(?:it|this|the|current|that))?(?:\s+(?:window|app))?$"),
     })
 }
 
@@ -656,6 +702,11 @@ fn parse_lower(intent: &str) -> Option<Reflex> {
     let s = s.trim_start_matches("please ").trim_end_matches(" please").trim().to_string();
     if s.is_empty() {
         return None;
+    }
+    if s != "undo close tab" {
+        if let Some(h) = history(&s) {
+            return Some(h);
+        }
     }
     if let Some(n) = nav(&s) {
         return Some(n);
@@ -828,6 +879,25 @@ mod tests {
         assert_eq!(parse("go to the second tab"), key("ctrl+2"));
         assert_eq!(parse("go to tab 3"), key("ctrl+3"));
         assert_eq!(parse("reopen closed tab"), key("ctrl+shift+t"));
+        let h = |x: Hist| Some(Reflex::History(x));
+        assert_eq!(parse("Undo."), h(Hist::Undo(1)));
+        assert_eq!(parse("undo that"), h(Hist::Undo(1)));
+        assert_eq!(parse("undo the last two things"), h(Hist::Undo(2)));
+        assert_eq!(parse("undo twice"), h(Hist::Undo(2)));
+        assert_eq!(parse("revert what you just did"), h(Hist::Undo(1)));
+        assert_eq!(parse("undo close tab"), key("ctrl+shift+t"));
+        assert_eq!(parse("Open it again."), h(Hist::Reopen));
+        assert_eq!(parse("reopen it"), h(Hist::Reopen));
+        assert_eq!(parse("bring it back"), h(Hist::Reopen));
+        assert_eq!(parse("reopen the window"), h(Hist::Reopen));
+        assert_eq!(parse("restore what I closed"), h(Hist::Reopen));
+        assert_eq!(parse("restore this window"), Some(Reflex::Window("restore")));
+        assert_eq!(parse("redo"), h(Hist::Redo));
+        assert_eq!(parse("do it again"), h(Hist::Again));
+        assert_eq!(parse("repeat that"), h(Hist::Again));
+        assert_eq!(parse("one more time"), h(Hist::Again));
+        assert_eq!(parse("open spotify again"), parse("open spotify again"));
+        assert_ne!(parse("open spotify"), h(Hist::Reopen));
         assert_eq!(parse("close tab"), Some(Reflex::CloseTab));
         assert_eq!(parse("Search for Arjit Singh songs."), Some(Reflex::SearchHere("arjit singh songs".into())));
         assert_eq!(parse("search youtube for arijit singh"), Some(Reflex::OpenUrl { url: "https://www.youtube.com/results?search_query=arijit+singh".into(), browser: None }));

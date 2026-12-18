@@ -12,6 +12,7 @@ pub mod draw;
 pub mod howto;
 pub mod recent;
 pub mod reflex;
+pub mod undo;
 pub mod usage;
 
 use anyhow::{anyhow, bail, Result};
@@ -158,6 +159,12 @@ pub fn run_command(
     };
     let window = ex.worked_in.clone().or_else(|| target.as_ref().map(|t| t.title.clone()));
     recent::record(intent, window.as_deref(), &ex.did, &outcome);
+    // What it changed, for "undo" / "open it again". An undo or reopen is not itself undone.
+    let is_history = matches!(reflex::parse(intent), Some(reflex::Reflex::History(reflex::Hist::Undo(_) | reflex::Hist::Reopen)));
+    if !is_history && matches!(res, Ok((Outcome::Done, _))) {
+        let replayed = ex.replayed.take();
+        undo::record(replayed.as_deref().unwrap_or(intent), ex.route, &ex.did, std::mem::take(&mut ex.backs));
+    }
     res
 }
 
@@ -203,6 +210,10 @@ fn run_command_in(
             return run_command_in(ex, &rest, Instant::now(), planner, None);
         }
     }
+    // "undo", "open it again", "redo", "do it again": from what the last requests did.
+    if let Some(reflex::Reflex::History(h)) = &simple {
+        return ex.history(h.clone(), intent, t_submit, planner, target);
+    }
     // "open X": an installed app, else a website, else a near name to offer, else the planner.
     if let Some(reflex::Reflex::Open(name)) = &simple {
         match route_open(ex.p, name) {
@@ -243,6 +254,9 @@ fn run_command_in(
     let out = ex.run_intent(pl, intent, target)?;
     Ok((out, ex.route))
 }
+
+/// The most planner rounds a task in stages may use (see `PLAN` in the planner prompt).
+const PLAN_MAX_CALLS: u32 = 16;
 
 /// Requests that came from the microphone, with the words speech-to-text was unsure of: the
 /// planner reads such a request as possibly misheard ("fast profile" -> "first profile").
@@ -413,6 +427,10 @@ pub struct Executor<'a> {
     /// How the last request was handled: "simple" (reflex), "exact" (one matching button),
     /// "memory" (replayed a remembered program) or "ai" (planner).
     pub route: &'static str,
+    /// Ways back from what this request did, for "undo" and "open it again" (see [`undo`]).
+    pub backs: Vec<undo::Back>,
+    /// "redo" / "do it again": the earlier request that was run again.
+    replayed: Option<String>,
     first_action_logged: bool,
     /// Screenshot geometry of the current SCREEN (window rect, scale), when one was attached.
     shot: Option<(bj_platform::Rect, f32)>,
@@ -476,6 +494,8 @@ impl<'a> Executor<'a> {
             t_submit: Instant::now(),
             route: "ai",
             first_action_logged: false,
+            backs: vec![],
+            replayed: None,
             shot: None,
             want_look: false,
             want_camera: false,
@@ -609,6 +629,7 @@ impl<'a> Executor<'a> {
             Op::FindInList(t, x) => format!("find “{}” in {}", short(x, 30), self.target_name(t)),
             Op::Toggle(t, on) => format!("turn {} {}", if *on { "on" } else { "off" }, self.target_name(t)),
             Op::Focus(t) => format!("go to {}", self.target_name(t)),
+            Op::Hover(t) => format!("point at {}", self.target_name(t)),
             Op::Scroll { target, down, .. } => format!("scroll {} in {}", if *down { "down" } else { "up" }, self.target_name(target)),
             Op::Type(text) => format!("type “{}”", short(text, 40)),
             Op::Key(k) => format!("press {k}"),
@@ -1032,6 +1053,18 @@ impl<'a> Executor<'a> {
             Op::FindInList(t, x) => via = self.perform(t, Action::FindInList(x.clone()))?,
             Op::Toggle(t, st) => via = self.perform(t, Action::Toggle(*st))?,
             Op::Focus(t) => via = self.perform(t, Action::Focus)?,
+            Op::Hover(t) => {
+                let sel = self.selector(t)?;
+                let el = self.p.resolve(&sel, Duration::from_millis(1500))?;
+                let r = self.p.describe(el)?.rect;
+                if r.is_empty() {
+                    bail!("that element is not on the screen");
+                }
+                self.p.pointer(&bj_platform::Pointer::Hover { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 })?;
+                // Hover menus and cards open after a short delay.
+                std::thread::sleep(Duration::from_millis(450));
+                via = "hover";
+            }
             Op::Scroll { target, down, amount } => via = self.perform(target, Action::Scroll { down: *down, amount: *amount })?,
             Op::Type(text) => {
                 self.p.inject_text(text)?;
@@ -1166,6 +1199,7 @@ impl<'a> Executor<'a> {
                     None => self.p.target_window()?,
                 };
                 self.p.close_window(&w)?;
+                self.backs.push(undo::Back::Reopen { process: w.process.clone(), title: w.title.clone() });
                 via = "close";
             }
             Op::Place(place) => {
@@ -1595,12 +1629,24 @@ impl<'a> Executor<'a> {
             let ms = t_submit.elapsed().as_secs_f64() * 1000.0;
             me.trace.ev("first_action", json!({ "since_submit_ms": ms }));
         };
+        if matches!(r, Reflex::VolumeSet(_) | Reflex::VolumeStep { .. } | Reflex::Mute(_)) {
+            if let Ok((level, muted)) = self.p.volume() {
+                self.backs.push(undo::Back::Volume { level, muted });
+            }
+        }
         let res: Result<String> = (|| -> Result<String> {
             match r {
                 Reflex::Open(app) => {
                     first(self);
                     match self.p.launch(app) {
-                        Ok(_) => Ok(format!("opened {app}")),
+                        Ok(new) => {
+                            if new {
+                                if let Ok(w) = self.p.foreground_window() {
+                                    self.backs.push(undo::Back::CloseWindow { window: w });
+                                }
+                            }
+                            Ok(format!("opened {app}"))
+                        }
                         // The app index named it but it would not start: the website, else the planner.
                         Err(e) if format!("{e:#}").contains("no installed app") => match reflex::site(app) {
                             Some(url) => {
@@ -1706,6 +1752,7 @@ impl<'a> Executor<'a> {
                     for w in &wins {
                         self.progress(&format!("close “{}”", short(&w.title, 40)));
                         self.p.close_window(w)?;
+                        self.backs.push(undo::Back::Reopen { process: w.process.clone(), title: w.title.clone() });
                     }
                     Ok(format!("closed {}", wins.iter().map(|w| format!("\"{}\"", w.title)).collect::<Vec<_>>().join(", ")))
                 }
@@ -1752,6 +1799,7 @@ impl<'a> Executor<'a> {
                     self.p.activate(&w)?;
                     first(self);
                     self.p.inject_keys("ctrl+t")?;
+                    self.backs.push(undo::Back::CloseTab { window: w.clone() });
                     Ok(format!("new tab in \"{}\"", w.title))
                 }
                 Reflex::Tab { what, browser } => {
@@ -1809,6 +1857,17 @@ impl<'a> Executor<'a> {
                         }
                         self.p.inject_keys(key)?;
                     }
+                    let opposite = match *key {
+                        "alt+left" => Some("alt+right"),
+                        "alt+right" => Some("alt+left"),
+                        "ctrl+plus" => Some("ctrl+minus"),
+                        "ctrl+minus" => Some("ctrl+plus"),
+                        "ctrl+shift+t" => Some("ctrl+w"),
+                        _ => None,
+                    };
+                    if let Some(k) = opposite {
+                        self.backs.push(undo::Back::Keys { window: w.clone(), keys: k.into(), times: *times });
+                    }
                     let what = match *key {
                         "alt+left" => "back",
                         "alt+right" => "forward",
@@ -1825,6 +1884,9 @@ impl<'a> Executor<'a> {
                     self.p.activate(&w)?;
                     first(self);
                     self.p.inject_keys("ctrl+w")?;
+                    if is_browser(&w.process) {
+                        self.backs.push(undo::Back::ReopenTab { window: w.clone() });
+                    }
                     Ok(format!("closed a tab in \"{}\"", w.title))
                 }
                 Reflex::Place { app, place } => {
@@ -1883,6 +1945,8 @@ impl<'a> Executor<'a> {
                     self.emit(RunEvent::Say(msg.clone()));
                     Ok(msg)
                 }
+                // Handled before reflexes run (see `Executor::history`).
+                Reflex::History(_) => bail!("{NEED_AI}undo history is handled by run_command"),
                 Reflex::Window(state) => {
                     let w = match target.clone() {
                         Some(w) => w,
@@ -1890,6 +1954,9 @@ impl<'a> Executor<'a> {
                     };
                     first(self);
                     self.p.set_window_state(&w, state)?;
+                    if *state != "restore" {
+                        self.backs.push(undo::Back::Restore { window: w.clone() });
+                    }
                     Ok(format!("{state} \"{}\"", w.title))
                 }
             }
@@ -1911,6 +1978,182 @@ impl<'a> Executor<'a> {
         };
         self.audit.write(json!({ "ev": "run_end", "outcome": format!("{out:?}") }));
         Ok(out)
+    }
+
+    /// "undo", "open it again", "redo", "do it again" (see [`undo`]).
+    fn history(&mut self, h: reflex::Hist, intent: &str, t_submit: Instant, planner: Option<Arc<dyn Planner>>, target: Option<WindowInfo>) -> Result<(Outcome, &'static str)> {
+        use reflex::Hist;
+        self.route = "simple";
+        self.trace.ev("intent", json!({ "intent": intent, "route": "history", "what": format!("{h:?}") }));
+        let front_keys = |me: &mut Self, keys: &str| -> Result<(Outcome, &'static str)> {
+            let w = match target.clone() {
+                Some(w) => w,
+                None => me.p.target_window()?,
+            };
+            me.p.activate(&w)?;
+            me.p.inject_keys(keys)?;
+            me.progress(&format!("press {keys} in “{}”", short(&w.title, 40)));
+            Ok((Outcome::Done, "simple"))
+        };
+        match h {
+            Hist::Undo(times) => {
+                let mut undid = 0;
+                for _ in 0..times {
+                    let Some(e) = undo::take_last() else { break };
+                    self.trace.ev("undo", json!({ "intent": e.intent, "backs": format!("{:?}", e.backs), "route": e.route }));
+                    if e.backs.is_empty() {
+                        // Not tracked here (typing, clicks): the planner reverses its own steps.
+                        let Some(pl) = planner.clone() else {
+                            return Ok((Outcome::Failed(format!("I can't undo “{}” without the AI planner", e.intent)), "simple"));
+                        };
+                        let did = if e.did.is_empty() { "nothing recorded".to_string() } else { e.did.join("; ") };
+                        let ask = format!(
+                            "Undo the earlier request “{}” (what was done: {did}). Put things back as they were before it: \
+                             press the app's undo (ctrl+z) once for each change it made, or reverse the steps. Do not redo the request.",
+                            e.intent
+                        );
+                        let out = self.run_intent(pl, &ask, target.clone())?;
+                        if !matches!(out, Outcome::Done) {
+                            return Ok((out, self.route));
+                        }
+                    } else {
+                        for b in e.backs.iter().rev() {
+                            let m = self.apply_back(b)?;
+                            self.progress(&format!("undo “{}”: {m}", short(&e.intent, 40)));
+                        }
+                    }
+                    undid += 1;
+                }
+                if undid == 0 {
+                    // Nothing of ours to undo just now: the app's own undo.
+                    return front_keys(self, "ctrl+z");
+                }
+                Ok((Outcome::Done, self.route))
+            }
+            Hist::Reopen => match undo::take_reopen() {
+                Some(e) => {
+                    self.trace.ev("reopen", json!({ "intent": e.intent, "backs": format!("{:?}", e.backs) }));
+                    for b in e.backs.iter().rev() {
+                        let m = self.apply_back(b)?;
+                        self.progress(&m);
+                    }
+                    Ok((Outcome::Done, "simple"))
+                }
+                None => match planner {
+                    // Nothing closed this session: the planner reads the running memory.
+                    Some(pl) => {
+                        let out = self.run_intent(pl, intent, target)?;
+                        Ok((out, self.route))
+                    }
+                    None => Ok((Outcome::Failed("I haven't closed anything to open again".into()), "simple")),
+                },
+            },
+            Hist::Redo => match undo::take_redo() {
+                Some(i) => {
+                    self.trace.ev("redo", json!({ "intent": i }));
+                    self.progress(&format!("redo “{i}”"));
+                    self.replayed = Some(i.clone());
+                    run_command_in(self, &i, t_submit, planner, target)
+                }
+                None => front_keys(self, "ctrl+y"),
+            },
+            Hist::Again => match undo::last_intent() {
+                Some(i) => {
+                    self.trace.ev("again", json!({ "intent": i }));
+                    self.progress(&format!("again: “{i}”"));
+                    self.replayed = Some(i.clone());
+                    run_command_in(self, &i, t_submit, planner, target)
+                }
+                None => Ok((Outcome::Failed("there is nothing to do again yet".into()), "simple")),
+            },
+        }
+    }
+
+    /// Put back one change (see [`undo::Back`]); says what it did.
+    fn apply_back(&mut self, b: &undo::Back) -> Result<String> {
+        use undo::Back;
+        self.check_kill()?;
+        // The window, if it is still open (the handle may have gone: then another window of the app).
+        let alive = |me: &mut Self, w: &WindowInfo| -> Option<WindowInfo> {
+            let wins = me.p.windows().ok()?;
+            wins.iter().find(|x| x.handle == w.handle).cloned().or_else(|| wins.into_iter().find(|x| x.process.eq_ignore_ascii_case(&w.process)))
+        };
+        let launch = |me: &mut Self, what: &str| -> Result<()> {
+            if std::env::var_os("BJ_TEST_NO_LAUNCH").is_some() {
+                me.trace.ev("launch_skipped", json!({ "app": what }));
+                return Ok(());
+            }
+            me.p.launch(what).map(|_| ())
+        };
+        match b {
+            Back::Reopen { process, title } => {
+                if is_browser(process) {
+                    // The browser's own "reopen closed window": in a window of it that is still
+                    // open, else after starting it.
+                    let w = self.p.windows()?.into_iter().find(|x| x.process.eq_ignore_ascii_case(process));
+                    match w {
+                        Some(w) => self.p.activate(&w)?,
+                        None => {
+                            launch(self, process.trim_end_matches(".exe"))?;
+                            std::thread::sleep(Duration::from_millis(600));
+                        }
+                    }
+                    self.p.inject_keys("ctrl+shift+t")?;
+                    return Ok(format!("reopened “{}”", short(title, 40)));
+                }
+                // Store apps run inside ApplicationFrameHost: open them by their title.
+                let app = if process.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+                    title.rsplit(" - ").next().unwrap_or(title).trim().to_string()
+                } else {
+                    process.trim_end_matches(".exe").trim_end_matches(".EXE").to_string()
+                };
+                launch(self, &app)?;
+                Ok(format!("opened {app} again (was “{}”)", short(title, 40)))
+            }
+            Back::ReopenTab { window } => {
+                let w = alive(self, window).ok_or_else(|| anyhow!("the browser window is closed"))?;
+                self.p.activate(&w)?;
+                self.p.inject_keys("ctrl+shift+t")?;
+                Ok(format!("reopened the tab in “{}”", short(&w.title, 40)))
+            }
+            Back::CloseTab { window } => {
+                let w = alive(self, window).ok_or_else(|| anyhow!("the browser window is closed"))?;
+                self.p.activate(&w)?;
+                self.p.inject_keys("ctrl+w")?;
+                Ok(format!("closed the tab in “{}”", short(&w.title, 40)))
+            }
+            Back::Keys { window, keys, times } => {
+                let w = alive(self, window).ok_or_else(|| anyhow!("that window is closed"))?;
+                self.p.activate(&w)?;
+                for k in 0..*times {
+                    if k > 0 {
+                        std::thread::sleep(Duration::from_millis(350));
+                    }
+                    self.p.inject_keys(keys)?;
+                }
+                Ok(format!("pressed {keys} in “{}”", short(&w.title, 40)))
+            }
+            Back::Restore { window } => {
+                let w = alive(self, window).filter(|w| w.handle == window.handle).ok_or_else(|| anyhow!("that window is closed"))?;
+                self.p.set_window_state(&w, "restore")?;
+                let _ = self.p.activate(&w);
+                Ok(format!("restored “{}”", short(&w.title, 40)))
+            }
+            Back::CloseWindow { window } => {
+                let open = self.p.windows()?.into_iter().find(|x| x.handle == window.handle);
+                match open {
+                    Some(w) => {
+                        self.p.close_window(&w)?;
+                        Ok(format!("closed “{}”", short(&w.title, 40)))
+                    }
+                    None => Ok("it was already closed".into()),
+                }
+            }
+            Back::Volume { level, muted } => {
+                self.p.set_volume(Some(*level), Some(*muted))?;
+                Ok(format!("volume back to {:.0}%{}", level * 100.0, if *muted { " (muted)" } else { "" }))
+            }
+        }
     }
 
     /// Count down on the screen, take a webcam photo on "Shoot!", pick a hand, and let the
@@ -2048,6 +2291,7 @@ impl<'a> Executor<'a> {
         let mut failed_calls: std::collections::HashSet<u32> = Default::default();
         // Canvas work (drawing, design tools) needs look-act-check rounds: allow a few more.
         let mut budget = self.opts.max_calls;
+        let mut time_limit = self.opts.max_time;
         let mut verify_forced = false;
         let mut round_sigs: Vec<String> = vec![];
         let mut repeats = 0u32;
@@ -2056,12 +2300,27 @@ impl<'a> Executor<'a> {
         while call < budget {
             call += 1;
             let call = call - 1;
-            if started.elapsed() > self.opts.max_time {
+            if started.elapsed() > time_limit {
                 return Ok(Outcome::Failed("time budget exhausted".into()));
             }
             if self.p.kill_requested() {
                 self.trace.ev("killed", json!({ "where": "round" }));
                 return Ok(Outcome::Killed);
+            }
+            // A spoken request already acted on: the AI read its unsure words as what it pressed.
+            // Without this it may look for the misheard words again and ask ("no 'drops' here").
+            if call > 0 && !self.did.is_empty() {
+                if let Some(u) = spoken_words(intent).filter(|u| !u.is_empty()) {
+                    let note = format!(
+                        "SPOKEN REQUEST ALREADY ACTED ON: you read the unsure words {} as what you did ({}). Those heard words are \
+                         sound-alikes and will not appear on the SCREEN: judge the result by your reading. If it is done, reply {{\"done\":{{}}}}.",
+                        u.iter().map(|w| format!("“{w}”")).collect::<Vec<_>>().join(", "),
+                        short(&self.did.join("; "), 160)
+                    );
+                    if !progress.iter().any(|p| p.starts_with("SPOKEN REQUEST ALREADY ACTED ON")) {
+                        progress.push(note);
+                    }
+                }
             }
             // What the user said while we worked steers this round (Skydive-style "no, up, up").
             self.pull_steer();
@@ -2274,12 +2533,19 @@ impl<'a> Executor<'a> {
                                 Ok(Line::Narration(n)) => self.trace.ev("narration", json!({ "text": n })),
                                 Ok(Line::Plan(stages)) => {
                                     self.trace.ev("plan", json!({ "stages": stages }));
+                                    // A task in stages (a series, a booking): rounds for each stage.
+                                    budget = budget.max((self.opts.max_calls + 2 * stages.len() as u32).min(PLAN_MAX_CALLS));
+                                    time_limit = time_limit.max(self.opts.max_time * 2);
                                     self.plan = stages.clone();
                                     self.at = 0;
                                     self.emit(RunEvent::Plan(stages));
                                 }
                                 Ok(Line::At(n)) => {
                                     if n != self.at {
+                                        // Reaching a new stage is progress: keep going.
+                                        if n > self.at {
+                                            budget = budget.max((call + 3).min(PLAN_MAX_CALLS));
+                                        }
                                         self.at = n;
                                         self.emit(RunEvent::At(n));
                                     }
@@ -2499,7 +2765,7 @@ fn short(s: &str, n: usize) -> String {
 
 fn step_target(op: &Op) -> Option<&Target> {
     match op {
-        Op::Press(t) | Op::SetValue(t, _) | Op::Select(t, _) | Op::FindInList(t, _) | Op::Toggle(t, _) | Op::Focus(t) => Some(t),
+        Op::Press(t) | Op::SetValue(t, _) | Op::Select(t, _) | Op::FindInList(t, _) | Op::Toggle(t, _) | Op::Focus(t) | Op::Hover(t) => Some(t),
         Op::Scroll { target, .. } => Some(target),
         _ => None,
     }

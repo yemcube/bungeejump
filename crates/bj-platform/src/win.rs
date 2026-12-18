@@ -235,6 +235,135 @@ impl WinPlatform {
         Ok(vec![])
     }
 
+    /// Pop-up windows of `w`'s app on top of it (dropdown lists, menus, hover cards, bubbles):
+    /// owned by it, or caption-less pop-ups of the same process that overlap it and are smaller.
+    /// At most 3, topmost first, with a label for the digest.
+    fn snapshot_once(&mut self, w: &WindowInfo) -> Result<Snapshot> {
+        let t0 = Instant::now();
+        let root = self.auto.element_from_handle(Handle::from(w.handle)).map_err(|e| anyhow!("{e}"))?;
+        let cr = self.auto.create_cache_request().map_err(|e| anyhow!("{e}"))?;
+        let props = [UIProperty::Name, UIProperty::ControlType, UIProperty::IsOffscreen, UIProperty::IsEnabled,
+            UIProperty::AutomationId, UIProperty::IsPassword, UIProperty::ValueValue, UIProperty::BoundingRectangle,
+            UIProperty::ToggleToggleState];
+        for p in props {
+            cr.add_property(p).map_err(|e| anyhow!("{e}"))?;
+        }
+        let cond = self.auto.get_control_view_condition().map_err(|e| anyhow!("{e}"))?;
+        let els = root.find_all_build_cache(TreeScope::Subtree, &cond, &cr).map_err(|e| anyhow!("{e}"))?;
+        self.table.clear();
+        let mut nodes = Vec::with_capacity(els.len());
+        // Pop-ups of the same app above the window: a web page's dropdown list, hover cards, menus,
+        // autofill and permission bubbles are top-level windows of their own in Chrome and most
+        // apps, outside the window's tree. Their elements follow the window's, after a marker.
+        let mut els: Vec<(UIElement, Option<String>)> = els.into_iter().map(|e| (e, None)).collect();
+        for (h, label) in self.popups_over(w) {
+            let Ok(proot) = self.auto.element_from_handle(Handle::from(h)) else { continue };
+            let Ok(pels) = proot.find_all_build_cache(TreeScope::Subtree, &cond, &cr) else { continue };
+            // Only a pop-up with something to read (a browser may list a dropdown's options in the
+            // page itself and leave its pop-up window empty).
+            let readable = pels.iter().skip(1).any(|e| !e.is_cached_offscreen().unwrap_or(false) && !e.get_cached_name().unwrap_or_default().trim().is_empty());
+            if !readable {
+                continue;
+            }
+            for (k, e) in pels.into_iter().enumerate() {
+                els.push((e, (k == 0).then(|| label.clone())));
+            }
+        }
+        for (i, (e, marker)) in els.into_iter().enumerate() {
+            let ct = e.get_cached_control_type().unwrap_or(ControlType::Custom);
+            let is_password = e.is_cached_password().unwrap_or(false);
+            let value = if is_password {
+                None
+            } else {
+                e.get_cached_property_value(UIProperty::ValueValue).ok().and_then(|v| v.get_string().ok())
+            };
+            let rect = e.get_cached_bounding_rectangle().map(|r| Rect {
+                left: r.get_left(), top: r.get_top(), right: r.get_right(), bottom: r.get_bottom(),
+            }).unwrap_or_default();
+            let toggled = if matches!(ct, ControlType::CheckBox | ControlType::RadioButton | ControlType::Button | ControlType::MenuItem | ControlType::ListItem | ControlType::TreeItem) {
+                e.get_cached_property_value(UIProperty::ToggleToggleState).ok()
+                    .and_then(|v| TryInto::<i32>::try_into(&v).ok())
+                    .and_then(|n| match n { 0 => Some(false), 1 => Some(true), _ => None })
+            } else {
+                None
+            };
+            let (role, name) = match marker {
+                Some(label) => ("window".to_string(), label),
+                None => (role_name(ct), e.get_cached_name().unwrap_or_default()),
+            };
+            nodes.push(Node {
+                index: i,
+                toggled,
+                role,
+                name,
+                value,
+                automation_id: e.get_cached_automation_id().unwrap_or_default(),
+                enabled: e.is_cached_enabled().unwrap_or(true),
+                offscreen: e.is_cached_offscreen().unwrap_or(false),
+                is_password,
+                rect,
+                depth: 0,
+            });
+            self.table.push(e);
+        }
+        Ok(Snapshot { window: w.clone(), nodes, took: t0.elapsed() })
+    }
+
+    /// A browser page whose content is not in the accessibility tree yet: the page's document
+    /// node with nothing inside its area.
+    fn empty_web_page(snap: &Snapshot) -> bool {
+        const CHROMIUM: &[&str] = &["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "arc.exe"];
+        if !CHROMIUM.iter().any(|p| snap.window.process.eq_ignore_ascii_case(p)) {
+            return false;
+        }
+        // Every tab has a page (RootWebArea), the new-tab page too: none yet means not built.
+        let Some(doc) = snap.nodes.iter().find(|n| n.role == "document" && n.automation_id == "RootWebArea") else {
+            return true;
+        };
+        let r = &doc.rect;
+        if r.right - r.left < 50 || r.bottom - r.top < 50 {
+            return false;
+        }
+        !snap.nodes.iter().any(|n| {
+            n.index != doc.index && n.role != "window" && n.rect.right > n.rect.left
+                && n.rect.left >= r.left && n.rect.top >= r.top && n.rect.right <= r.right && n.rect.bottom <= r.bottom
+        })
+    }
+
+    fn popups_over(&self, w: &WindowInfo) -> Vec<(isize, String)> {
+        let mut out = vec![];
+        let main = HWND(w.handle as *mut _);
+        let rect = |h: HWND| unsafe {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            r
+        };
+        let m = rect(main);
+        let area = |r: &windows::Win32::Foundation::RECT| (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+        for p in self.enum_windows(false) {
+            if p.handle == w.handle {
+                break; // z-order: only windows above it
+            }
+            if p.pid != w.pid || out.len() >= 3 {
+                continue;
+            }
+            let h = HWND(p.handle as *mut _);
+            let r = rect(h);
+            let overlaps = r.left < m.right && r.right > m.left && r.top < m.bottom && r.bottom > m.top;
+            let (owned, popup) = unsafe {
+                let owner = GetWindow(h, GW_OWNER).unwrap_or_default();
+                let style = GetWindowLongW(h, GWL_STYLE) as u32;
+                (owner == main, style & WS_POPUP.0 != 0 && style & WS_CAPTION.0 != WS_CAPTION.0)
+            };
+            if !(owned || popup) || !overlaps || area(&r) >= area(&m) {
+                continue;
+            }
+            let what = if p.class == "#32768" { "menu".to_string() } else if p.title.is_empty() { "pop-up".to_string() } else { format!("pop-up “{}”", p.title) };
+            out.push((p.handle, format!("{what} open on top of this window (its items follow)")));
+        }
+        out
+    }
+
     /// Visible, uncloaked, non-tool top-level windows in z-order. Untitled windows (menus, popups)
     /// are included only when `titled_only` is false.
     fn enum_windows(&self, titled_only: bool) -> Vec<WindowInfo> {
@@ -601,9 +730,16 @@ impl Platform for WinPlatform {
         let mut existing_since: Option<Instant> = None;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(30));
-            let wins = self.windows()?;
+            // Windows Terminal: started as wt.exe, its window belongs to WindowsTerminal.exe, and
+            // terminals are left out of the usual window list (never acted on).
+            let term = exe.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("wt.exe"));
+            let wins = if term {
+                self.enum_windows(true).into_iter().filter(|w| Self::test_guard(w).is_ok()).collect()
+            } else {
+                self.windows()?
+            };
             let matching: Vec<&WindowInfo> = wins.iter()
-                .filter(|w| exe.as_deref().map(|e| w.process.eq_ignore_ascii_case(e)).unwrap_or(false)
+                .filter(|w| exe.as_deref().map(|e| w.process.eq_ignore_ascii_case(e) || (term && w.process.eq_ignore_ascii_case("WindowsTerminal.exe"))).unwrap_or(false)
                     || w.title.to_lowercase().contains(&title_key)
                     || proc_key.as_deref().is_some_and(|k| w.process.to_lowercase().contains(k)))
                 .collect();
@@ -624,53 +760,19 @@ impl Platform for WinPlatform {
         bail!("no window for {app:?} appeared within 8 s")
     }
     fn snapshot(&mut self, w: &WindowInfo) -> Result<Snapshot> {
+        // Chrome and Edge build a page's accessibility tree only once something asks for it, and
+        // the first answers may hold just the browser's own buttons and an empty page. Read again.
         let t0 = Instant::now();
-        let root = self.auto.element_from_handle(Handle::from(w.handle)).map_err(|e| anyhow!("{e}"))?;
-        let cr = self.auto.create_cache_request().map_err(|e| anyhow!("{e}"))?;
-        let props = [UIProperty::Name, UIProperty::ControlType, UIProperty::IsOffscreen, UIProperty::IsEnabled,
-            UIProperty::AutomationId, UIProperty::IsPassword, UIProperty::ValueValue, UIProperty::BoundingRectangle,
-            UIProperty::ToggleToggleState];
-        for p in props {
-            cr.add_property(p).map_err(|e| anyhow!("{e}"))?;
+        let mut snap = self.snapshot_once(w)?;
+        for _ in 0..6 {
+            if !Self::empty_web_page(&snap) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            snap = self.snapshot_once(w)?;
         }
-        let cond = self.auto.get_control_view_condition().map_err(|e| anyhow!("{e}"))?;
-        let els = root.find_all_build_cache(TreeScope::Subtree, &cond, &cr).map_err(|e| anyhow!("{e}"))?;
-        self.table.clear();
-        let mut nodes = Vec::with_capacity(els.len());
-        for (i, e) in els.into_iter().enumerate() {
-            let ct = e.get_cached_control_type().unwrap_or(ControlType::Custom);
-            let is_password = e.is_cached_password().unwrap_or(false);
-            let value = if is_password {
-                None
-            } else {
-                e.get_cached_property_value(UIProperty::ValueValue).ok().and_then(|v| v.get_string().ok())
-            };
-            let rect = e.get_cached_bounding_rectangle().map(|r| Rect {
-                left: r.get_left(), top: r.get_top(), right: r.get_right(), bottom: r.get_bottom(),
-            }).unwrap_or_default();
-            let toggled = if matches!(ct, ControlType::CheckBox | ControlType::RadioButton | ControlType::Button | ControlType::MenuItem | ControlType::ListItem | ControlType::TreeItem) {
-                e.get_cached_property_value(UIProperty::ToggleToggleState).ok()
-                    .and_then(|v| TryInto::<i32>::try_into(&v).ok())
-                    .and_then(|n| match n { 0 => Some(false), 1 => Some(true), _ => None })
-            } else {
-                None
-            };
-            nodes.push(Node {
-                index: i,
-                toggled,
-                role: role_name(ct),
-                name: e.get_cached_name().unwrap_or_default(),
-                value,
-                automation_id: e.get_cached_automation_id().unwrap_or_default(),
-                enabled: e.is_cached_enabled().unwrap_or(true),
-                offscreen: e.is_cached_offscreen().unwrap_or(false),
-                is_password,
-                rect,
-                depth: 0,
-            });
-            self.table.push(e);
-        }
-        Ok(Snapshot { window: w.clone(), nodes, took: t0.elapsed() })
+        snap.took = t0.elapsed();
+        Ok(snap)
     }
 
     fn resolve(&mut self, sel: &Selector, timeout: Duration) -> Result<ElementRef> {

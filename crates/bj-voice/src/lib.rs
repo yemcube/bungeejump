@@ -472,6 +472,27 @@ fn check_memory(model: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The Whisper prompt: the spelling hints, then the moment's context last (the end of the
+/// "previous text" weighs most). The context is cut to keep the prompt within Whisper's limit.
+pub fn with_context(base: &str, ctx: &str) -> String {
+    let ctx = ctx.trim();
+    if ctx.is_empty() {
+        return base.to_string();
+    }
+    let mut c: String = ctx.chars().take(MAX_CONTEXT).collect();
+    if c.len() < ctx.len() {
+        if let Some(i) = c.rfind([',', '.', ' ']) {
+            c.truncate(i);
+        }
+        let keep = c.trim_end_matches([',', ' ', ';', ':']).len();
+        c.truncate(keep);
+    }
+    format!("{base} {c}")
+}
+
+/// Characters of screen context given to Whisper (its prompt holds about 224 tokens in all).
+pub const MAX_CONTEXT: usize = 360;
+
 pub const DEFAULT_PROMPT: &str = "Open Gmail in Chrome. Draft an email to Amma. Open Claude. Open ChatGPT and start a new chat. Open Figma, add a status bar and align it to the top. Close the tab. Play Arijit Singh songs on YouTube. Send hi on WhatsApp. Set volume to 30. Open Swiggy, Zomato, Notion, Spotify, Paint.";
 
 impl Transcriber {
@@ -1124,6 +1145,9 @@ pub struct Listener {
     pub partial: Arc<std::sync::Mutex<String>>,
     /// Push-to-talk: set while the talk key is held; clearing it ends the sentence at once.
     pub hold: Arc<AtomicBool>,
+    /// What is on the screen and what was said before (see [`with_context`]): read by Whisper
+    /// with its spelling hints, so words that fit the moment come out right.
+    pub context: Arc<std::sync::Mutex<String>>,
     _stream: Option<cpal::Stream>,
     _worker: Option<worker::Worker>,
 }
@@ -1148,6 +1172,8 @@ impl Listener {
         }
         // Warm up: the first decode allocates buffers (and loads GPU kernels).
         let _ = tr.transcribe(&vec![0.0; RATE], false);
+        let base_prompt = tr.prompt.clone();
+        let context: Arc<std::sync::Mutex<String>> = Default::default();
         let vad = match &opts.vad_model {
             Some(p) => match Vad::load(p) {
                 Ok(v) => Some(v),
@@ -1233,6 +1259,7 @@ impl Listener {
         });
         let (model_name, gpu) = (opts.model.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string(), tr.gpu);
         let (mode, verify_below, th, pt) = (opts.mode, opts.verify_below, thinking.clone(), partial.clone());
+        let ctx = context.clone();
         std::thread::spawn(move || {
             let mut backlog: std::collections::VecDeque<Job> = Default::default();
             let mut finished = 0u64;
@@ -1255,6 +1282,8 @@ impl Listener {
                         last
                     }
                 };
+                // The screen and what was said before, as they are now.
+                tr.prompt = with_context(&base_prompt, &ctx.lock().unwrap());
                 let u = match job {
                     Job::Partial(audio, id) => {
                         if id <= finished {
@@ -1296,7 +1325,7 @@ impl Listener {
                 });
             }
         });
-        Ok(Listener { rx: trx, lost, crashed: Arc::new(AtomicBool::new(false)), mute, mic: label, level, speech, dead, neural, model: model_name, gpu, thinking, partial, hold, _stream: stream, _worker: None })
+        Ok(Listener { rx: trx, lost, crashed: Arc::new(AtomicBool::new(false)), mute, mic: label, level, speech, dead, neural, model: model_name, gpu, thinking, partial, hold, context, _stream: stream, _worker: None })
     }
 }
 
@@ -1334,6 +1363,17 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screen_context_goes_last_and_is_cut() {
+        assert_eq!(with_context("Open Chrome.", "  "), "Open Chrome.");
+        let p = with_context("Open Chrome.", "Window: Gmail. On screen: Inbox, Drafts.");
+        assert_eq!(p, "Open Chrome. Window: Gmail. On screen: Inbox, Drafts.");
+        let long = format!("On screen: {}", vec!["Button"; 200].join(", "));
+        let p = with_context("Base.", &long);
+        assert!(p.len() <= "Base. ".len() + MAX_CONTEXT);
+        assert!(!p.ends_with(','), "cut at a word: {p}");
+    }
+
     use super::*;
     #[test]
     fn unsure_words_from_token_probabilities() {

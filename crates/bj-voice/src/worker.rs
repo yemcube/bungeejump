@@ -130,9 +130,11 @@ pub fn serve(args: &[String]) -> ! {
     {
         let mute = mute.clone();
         let hold = listener.hold.clone();
+        let context = listener.context.clone();
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines() {
                 match line.as_deref() {
+                    Ok(l) if l.starts_with("C\t") => *context.lock().unwrap() = unesc(&l[2..]),
                     Ok("M1") => mute.store(true, Ordering::SeqCst),
                     Ok("M0") => mute.store(false, Ordering::SeqCst),
                     Ok("H1") => hold.store(true, Ordering::SeqCst),
@@ -305,14 +307,23 @@ impl Listener {
                 }
             })?;
         }
-        // Forward mute and push-to-talk changes.
+        // Forward mute, push-to-talk and context changes.
         let hold = Arc::new(AtomicBool::new(false));
+        let context: Arc<Mutex<String>> = Default::default();
         {
-            let (mute, hold, stop) = (mute.clone(), hold.clone(), stop.clone());
+            let (mute, hold, stop, context) = (mute.clone(), hold.clone(), stop.clone(), context.clone());
             let mut stdin: ChildStdin = stdin;
             std::thread::Builder::new().name("bj-voice-mute".into()).spawn(move || {
                 let (mut sent, mut sent_hold) = (None, false);
+                let mut sent_ctx = String::new();
                 while !stop.load(Ordering::SeqCst) {
+                    let c = context.lock().unwrap().clone();
+                    if c != sent_ctx {
+                        if stdin.write_all(format!("C\t{}\n", esc(&c)).as_bytes()).and_then(|_| stdin.flush()).is_err() {
+                            break;
+                        }
+                        sent_ctx = c;
+                    }
                     let m = mute.load(Ordering::SeqCst);
                     if sent != Some(m) {
                         if stdin.write_all(if m { b"M1\n" } else { b"M0\n" }).and_then(|_| stdin.flush()).is_err() {
@@ -346,6 +357,7 @@ impl Listener {
             thinking,
             partial,
             hold,
+            context,
             _stream: None,
             _worker: Some(worker),
         })

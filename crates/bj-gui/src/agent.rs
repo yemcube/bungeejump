@@ -343,6 +343,80 @@ fn platform() -> anyhow::Result<Box<dyn Platform>> {
     bj_platform::native()
 }
 
+/// What speech recognition reads with each sentence, besides its spelling hints: the window in
+/// front, the words on it (buttons, links, tabs, list items) and the last requests. A word that
+/// fits the moment ("Drafts" in a mail app, a profile name in a profile picker) then comes out
+/// right. Rebuilt when speech starts (the sentence takes longer than the look) and when the window
+/// in front changes. Stays on this PC: it goes to the local speech model only.
+fn spawn_hearing_context(shared: Arc<Shared>, meter: Arc<Meter>, out: Arc<Mutex<String>>, stop: Arc<AtomicBool>) {
+    if std::env::var_os("BJ_VOICE_NO_CONTEXT").is_some() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("bj-hear-context".into()).spawn(move || {
+        let Ok(mut p) = platform() else { return };
+        let mut was_speech = false;
+        let mut last: Option<(isize, String)> = None;
+        let mut built_at = Instant::now() - Duration::from_secs(60);
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(30));
+            let speech = meter.speech.load(Ordering::Relaxed);
+            let starts = speech && !was_speech;
+            was_speech = speech;
+            let front = shared.front.lock().unwrap().clone();
+            let key = front.as_ref().map(|w| (w.handle, w.title.clone()));
+            let moved = key != last && built_at.elapsed() > Duration::from_millis(1500);
+            if !(starts || moved) {
+                continue;
+            }
+            last = key;
+            built_at = Instant::now();
+            let said = bj_exec::recent::intents(2);
+            let c = hearing_context(p.as_mut(), front.as_ref(), &said);
+            *out.lock().unwrap() = c;
+        }
+    });
+}
+
+/// "Window: Inbox - Gmail. On screen: Compose, Inbox, Drafts, Sent. Said before: open gmail."
+pub fn hearing_context(p: &mut dyn Platform, front: Option<&WindowInfo>, said: &[String]) -> String {
+    let mut parts = vec![];
+    if let Some(w) = front {
+        let title = w.title.rsplit_once(" - ").map(|(a, b)| if b.contains("Chrome") || b.contains("Edge") || b.contains("Firefox") || b.contains("Brave") { a } else { w.title.as_str() }).unwrap_or(&w.title);
+        if !title.trim().is_empty() {
+            parts.push(format!("Window: {}.", title.trim()));
+        }
+        if let Ok(snap) = p.snapshot(w) {
+            const ROLES: &[&str] = &["button", "hyperlink", "tabitem", "listitem", "menuitem", "treeitem", "combobox", "checkbox", "radiobutton", "dataitem", "splitbutton", "edit"];
+            const SKIP: &[&str] = &["minimize", "minimise", "maximize", "maximise", "restore", "close", "back", "forward", "refresh", "reload"];
+            let mut seen = std::collections::HashSet::new();
+            let mut words = vec![];
+            for n in &snap.nodes {
+                if n.offscreen || n.is_password || !ROLES.contains(&n.role.as_str()) {
+                    continue;
+                }
+                let name = n.name.trim();
+                let len = name.chars().count();
+                if !(2..=32).contains(&len) || name.contains('@') || SKIP.contains(&name.to_lowercase().as_str()) {
+                    continue;
+                }
+                if seen.insert(name.to_lowercase()) {
+                    words.push(name.to_string());
+                }
+                if words.len() >= 30 {
+                    break;
+                }
+            }
+            if !words.is_empty() {
+                parts.push(format!("On screen: {}.", words.join(", ")));
+            }
+        }
+    }
+    if !said.is_empty() {
+        parts.push(format!("Said before: {}.", said.join(". ")));
+    }
+    parts.join(" ")
+}
+
 /// The window the request is about: the one in front, unless that is bungeejump itself (its
 /// window or a card), in which case the app window the user had in front before it.
 fn target_window(p: &mut dyn Platform, shared: &Shared) -> Option<WindowInfo> {
@@ -658,6 +732,8 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
             if !names.is_empty() {
                 lo.vocabulary = format!("Open {}.", names.join(", "));
             }
+            let hear = Arc::new(Mutex::new(String::new()));
+            spawn_hearing_context(shared.clone(), meter.clone(), hear.clone(), stop.clone());
             let mut follow_until: Option<Instant> = None;
             // Set after the microphone went away: keep trying to get it back.
             let mut reconnecting = false;
@@ -714,6 +790,13 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     continue 'mic;
                 }
                 meter.level.store(listener.level.load(Ordering::Relaxed), Ordering::Relaxed);
+                {
+                    let h = hear.lock().unwrap().clone();
+                    let mut c = listener.context.lock().unwrap();
+                    if *c != h {
+                        *c = h;
+                    }
+                }
                 // The window sleeps when nothing moves: wake it the moment one of these flips.
                 let flags = [(&meter.speech, &listener.speech), (&meter.thinking, &listener.thinking), (&meter.dead, &listener.dead)];
                 let mut flipped = false;
@@ -775,6 +858,13 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 if task_running() && (STOP.contains(&s.as_str()) || s.starts_with("stop ")) {
                     stop_current();
                     shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
+                    continue;
+                }
+                // "Stop" with nothing running was meant for us (a task that just ended): not a new task.
+                // "stop the music" and the like still run.
+                if !task_running() && STOP.contains(&s.as_str()) {
+                    shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
+                    shared.send(Event::Info("Nothing is running.".into()));
                     continue;
                 }
                 // 2. An open question takes a plain yes/no ("no, I said open Spotify" corrects it).

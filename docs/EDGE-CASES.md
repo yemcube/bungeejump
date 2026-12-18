@@ -16,16 +16,19 @@ wrong. Every case has a test. The **Test** column says which one:
 The live tests set `BJ_TEST_ONLY_PIDS`. With it, bungeejump refuses to activate, type into, move or
 close any window that does not belong to a test process. The tests never touch your own windows.
 
-Last run (17 Dec 2026):
+Last run (18 Dec 2026):
 
 | Suite | Result |
 |---|---|
-| unit | 69/69 |
-| close | 45/45 (3 rounds × 15) |
-| voice | 3 rounds × 114 clips: 113 right, 1 asked first, 0 wrong |
-| e2e | 9/9 (3 rounds × 3) |
-| speed | 15/15 (3 rounds × 5); Stop took 14-34 ms |
-| hearing | 27/27 (3 rounds × 9) with the real AI (Haiku) on test windows; misheard words reach the right button |
+| unit | 75/75 |
+| undo | 30/30 (3 rounds × 10), no AI |
+| close | 15/15 |
+| voice | 114 clips: 113 right, 1 asked first, 0 wrong. With an unrelated screen as context: 113 right, 1 wrong ("Open Claude" in noise heard as "Open to load") |
+| context | 66 clips (11 phrases × 3 voices, clean and noisy): right words 35/66 without screen context, 52/66 with it; silence, hiss and noise stayed empty (0/3 made-up words) |
+| e2e | 3/3 |
+| speed | 5/5 |
+| hearing | 54/54 (2 × 3 rounds × 9) with the real AI (Haiku) on test windows |
+| pop-ups | AI cases 6/6 (3 rounds × 2) in an isolated Edge; reading an open dropdown list 2/3 (the miss is the test's own timing) |
 
 ## 1. Hearing: speech to words
 
@@ -139,7 +142,71 @@ test windows can be touched, and no screenshots are sent.
 | 8.6 | Controls: "open the second profile", "open guest profile", "click inbox" | The second-profile case pressed the right button, then thought it had not worked and kept going (16 s, failed). A button's id pointed at a different element after the window rebuilt itself | Fixed: a button counts as gone when the window no longer has one with its name. Done in 1-2.5 s | hearing |
 | 8.7 | How often words are flagged | - | 5 of 57 noisy recordings had unsure words, and they were the right ones ("Open to load" for "Open Claude": "to", "load") | voice |
 
+## 9. Undo, reopen, redo, again
+
+bungeejump remembers the last 8 things it did (for 5 minutes; a closed window can be reopened for 30)
+and how to take each back. `tests/live/undotest.py` runs these on test windows, without the AI.
+
+| # | Says | Does | Test |
+|---|---|---|---|
+| 9.1 | "close it" … "open it again" / "reopen it" / "bring it back" / "restore what I closed" | Opens the closed app again (a browser: its window, then ctrl+shift+t for the tab) | undo |
+| 9.2 | "undo" / "undo that" / "take it back" | Takes back the last thing it did: a window it opened is closed, a closed one reopened, a tab closed or reopened, back/forward and zoom reversed, a minimized or maximized window restored, the volume put back | undo |
+| 9.3 | "undo the last two things" / "undo twice" / "undo 3 times" | Takes back that many, newest first | undo |
+| 9.4 | "undo" after a request the AI did (typing, a change in an app) | The AI is told what that request did and undoes it in the app (usually ctrl+z once per change) | unit |
+| 9.5 | "undo" with nothing remembered | Presses ctrl+z in the window in front | undo |
+| 9.6 | "redo" | Does again what was just undone; with nothing undone, ctrl+y | undo |
+| 9.7 | "do it again" / "again" / "once more" / "repeat that" | Runs the last request again | undo |
+| 9.8 | "open it again" with nothing closed | Says so instead of guessing an app called "it again" | undo |
+| 9.9 | "minimize it" / "maximize the app" | A quick step (no AI) that "undo" can restore | undo |
+
+## 10. Pop-ups, dropdowns and hover menus on websites
+
+`tests/live/poptest.py` opens a test page in Edge with its own empty profile and no extensions
+(never your browser or profile) and closes it after each case.
+
+| # | Case | Before | Now | Test |
+|---|---|---|---|---|
+| 10.1 | A dropdown list, menu or pop-up card that the browser shows as a separate window (Chrome, Edge, most apps) | Not read: the AI picked "Row C" again and again without seeing the options and ran out of tries (a cinema seat booking) | Pop-up windows of the same app over the window are read too, after a line saying a pop-up is open; its items follow | pop-ups |
+| 10.2 | A page dropdown (`<select>`) | Same | The AI clicks it, reads the options, and picks one | pop-ups |
+| 10.3 | A menu that appears only while the mouse rests on something ("More options", a video's ⋮ menu, a hover card) | No way to show it | New "hover" step: rests the mouse on the element, then reads the screen again | pop-ups |
+| 10.4 | Edge and Chrome build a page's element list only when first asked; the first read held only the browser's own buttons | The AI saw no page and asked for screenshots until it gave up | When a Chromium page shows up empty, it is read again (up to 1.5 s, once per page) | pop-ups |
+
+## 11. Longer series of tasks
+
+| # | Case | Before | Now | Test |
+|---|---|---|---|---|
+| 11.1 | A task in stages (book tickets: show, seats, pay) | 6 AI rounds for the whole task: "call budget (6) exhausted" | A plan with stages gets 2 more rounds per stage (up to 16) and twice the time; reaching a new stage gives 3 more. The AI is told to plan such tasks and to stop before paying unless asked | code |
+| 11.2 | "open terminal" | "no window for terminal appeared within 8 s": Windows Terminal starts as wt.exe but its window belongs to WindowsTerminal.exe | Finds the window | code |
+| 11.3 | "stop" said when nothing is running | Ran as a new AI request | "Nothing is running." ("stop the music" still runs) | code |
+| 11.4 | After pressing the right button for a misheard word, the AI looked for the misheard word again and asked ("no 'drops' here") | 2 of 27 | The AI is told it already acted on its reading of the unsure words, and judges by that | hearing |
+
+## 12. Hearing with the screen as context
+
+Whisper reads a short "previous text" before each sentence. bungeejump now puts there, besides the
+app names you open by voice: the window in front, up to 30 names on it (buttons, links, tabs, list
+items) and your last 2 requests. It is rebuilt when you start speaking and when the window in front
+changes. It never leaves the PC (it goes to the local speech model only); password fields and names
+with "@" are left out. Set `BJ_VOICE_NO_CONTEXT=1` to turn it off.
+
+| # | Case (spoken by Windows voices, clean and noisy) | Without | With |
+|---|---|---|---|
+| 12.1 | "Pick the show in Gachibowli" on a showtimes page | Gachiboli, Gachiboyli (0/6) | Gachibowli (6/6) |
+| 12.2 | "Select row Charlie" on a seat picker | "Rocholly", "raw Charlie" (2/6) | 6/6 |
+| 12.3 | "Switch to Penpot" with Penpot on screen | "Pen Put", "Pinport", "PaintBot" (1/6) | 4/6 |
+| 12.4 | "Open Instamart" in Swiggy | 3/6 | 5/6 |
+| 12.5 | A made-up name: "Open Zenvora profile" on a profile picker | 2/6 | 4/6 (2 more were "Zenvorah", which still matches the button) |
+| 12.6 | A hard name: "Click on Mrwhosetheboss" | 0/6 | 0/6: context helps only when the sound is close |
+| 12.7 | Words not on the screen ("scroll down a bit", "play Arijit Singh on Spotify" in Gmail) | Unchanged: not pulled toward the screen's words | |
+| 12.8 | Silence, hiss, room noise | Nothing | Nothing (no made-up words) |
+
 ## Known limits
+
+- Website tasks with several steps work but are often slow (5-20 s): the AI sometimes adds a check
+  that cannot pass and plans again. Booking sites with seat maps drawn as pictures still need screenshots.
+- Undo knows what bungeejump did, not what you did by hand. Undoing an AI change (typing, a setting)
+  relies on the app's own ctrl+z.
+- Screen context can also tip a noisy, unclear sentence the wrong way: in 1 of 114 clips (a noisy
+  one) it became a wrong command instead of a question.
 
 - Very noisy rooms or mumbled brand names can still be misheard. Those sentences are marked unsure,
   and the app asks "Did you say…?" before acting. A headset microphone helps most.

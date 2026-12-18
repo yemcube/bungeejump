@@ -51,6 +51,13 @@ pub fn lines() -> Vec<String> {
         .collect()
 }
 
+/// The last `n` requests (oldest first), as said, within 10 minutes.
+pub fn intents(n: usize) -> Vec<String> {
+    let log = LOG.lock().unwrap();
+    let v: Vec<String> = log.iter().rev().filter(|e| e.at.elapsed() < Duration::from_secs(600)).take(n).map(|e| e.intent.clone()).collect();
+    v.into_iter().rev().collect()
+}
+
 /// The last request, if it ended within `within` (its intent).
 pub fn last_within(within: Duration) -> Option<String> {
     LOG.lock().unwrap().back().filter(|e| e.at.elapsed() < within).map(|e| e.intent.clone())

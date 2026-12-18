@@ -259,6 +259,10 @@ fn run_file(p: &mut dyn Platform, model: &std::path::Path, file: &str, dry: bool
     if let Ok(v) = std::env::var("BJ_VOICE_VOCAB") {
         tr.prompt = format!("{} {}", bj_voice::DEFAULT_PROMPT, v.trim());
     }
+    // Tests: the screen context the app would give (see bj_gui's hearing context).
+    if let Ok(c) = std::env::var("BJ_VOICE_CONTEXT") {
+        tr.prompt = bj_voice::with_context(&tr.prompt, &c);
+    }
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let _ = tr.transcribe(&vec![0.0; bj_voice::RATE], false);
     // Several files (comma-separated) share one model load: a quick regression run.

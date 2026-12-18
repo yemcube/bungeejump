@@ -31,6 +31,8 @@ pub enum Op {
     FindInList(Target, String),
     Toggle(Target, bool),
     Focus(Target),
+    /// Rest the mouse on an element: shows what appears only on hover (menus, cards, tooltips).
+    Hover(Target),
     Scroll { target: Target, down: bool, amount: u32 },
     /// `fresh`: the intent needs a new, empty document in the app.
     OpenApp { name: String, fresh: bool },
@@ -156,6 +158,7 @@ fn parse_value(v: &Value, raw: &str) -> Result<Line> {
         "find_in_list" => Op::FindInList(target()?, need("text")?),
         "toggle" => Op::Toggle(target()?, o.get("state").and_then(|x| x.as_bool()).unwrap_or(true)),
         "focus" => Op::Focus(target()?),
+        "hover" => Op::Hover(target()?),
         "scroll" => Op::Scroll {
             target: target()?,
             down: s("direction").map(|d| d != "up").unwrap_or(true),
