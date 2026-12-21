@@ -267,6 +267,41 @@ fn run_file(p: &mut dyn Platform, model: &std::path::Path, file: &str, dry: bool
     let _ = tr.transcribe(&vec![0.0; bj_voice::RATE], false);
     // Several files (comma-separated) share one model load: a quick regression run.
     let files: Vec<&str> = file.split(',').map(str::trim).filter(|f| !f.is_empty()).collect();
+    // Tests: stream each file through the live speech detector (noise filter, Silero, level
+    // gate) as if it came from the microphone, and hear every sentence it cuts out.
+    if std::env::var_os("BJ_VOICE_SEGMENT").is_some() {
+        let root = model.parent().and_then(|d| d.parent()).unwrap_or(std::path::Path::new("."));
+        let vad_path = bj_voice::find_vad(root);
+        let front = std::env::var("BJ_VOICE_FRONT").unwrap_or_default();
+        for f in files {
+            let audio = bj_voice::read_wav(std::path::Path::new(f))?;
+            let vad = vad_path.as_deref().and_then(|p| bj_voice::Vad::load(p).ok());
+            let mut seg = bj_voice::Segmenter::new(bj_voice::VadConfig::default(), vad);
+            let mut utts = Vec::new();
+            for c in audio.chunks(512).chain(std::iter::once(&vec![0.0f32; bj_voice::RATE][..])) {
+                utts.extend(seg.push(c));
+            }
+            if utts.is_empty() {
+                println!("{f}\t(no speech)\t-\t0");
+            }
+            for (k, u) in utts.into_iter().enumerate() {
+                let t0 = Instant::now();
+                let got = bj_voice::recognize(&mut tr, &u.audio, 0.80)?;
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                match got {
+                    None => println!("{f}#{k}\t(no speech)\t-\t{ms:.0}"),
+                    Some((r, check)) => {
+                        let heard = match bj_voice::classify(&r.text, mode) {
+                            Heard::Command(c) => bj_voice::fix_heard(&c, &front),
+                            h => format!("{h:?}"),
+                        };
+                        println!("{f}#{k}\t{}\t{heard}\t{ms:.0}\t{:.2}\t{}\t{}\t{:.1}", r.text, r.conf, matches!(check, bj_voice::Check::Unsure { .. }), r.unsure.join(" "), u.level_db);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     if files.len() > 1 {
         for f in files {
             let audio = bj_voice::read_wav(std::path::Path::new(f))?;

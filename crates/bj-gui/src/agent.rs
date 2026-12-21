@@ -142,6 +142,21 @@ pub fn hands_free_takes(heard: &Heard, text: &str, conf: f32, unsure: bool, play
     }
 }
 
+/// Whether a spoken answer to an open question ("What should it say?") was clearly said. Room
+/// noise read as one odd word ("Tupagun.") or half a sentence must not become the answer: the
+/// question stays open for a clear one (or a typed one).
+pub fn answer_clear(text: &str, conf: f32, unsure: bool, playing: bool) -> bool {
+    let words = bj_voice::norm(text).split(' ').filter(|w| !w.is_empty()).count();
+    let min = if playing { 0.7 } else { 0.6 };
+    if words == 0 || unsure && conf < 0.75 {
+        return false;
+    }
+    if words == 1 {
+        return conf >= min + 0.1;
+    }
+    conf >= min
+}
+
 /// How long an open question waits for a spoken or typed answer.
 pub const FOLLOW_SECS: u64 = 30;
 
@@ -750,6 +765,8 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
             let hear = Arc::new(Mutex::new(String::new()));
             spawn_hearing_context(shared.clone(), meter.clone(), hear.clone(), stop.clone());
             let mut follow_until: Option<Instant> = None;
+            // How loud the user's own voice is: much quieter sentences are someone farther away.
+            let mut user_level = bj_voice::UserLevel::default();
             // Set after the microphone went away: keep trying to get it back.
             let mut reconnecting = false;
             // On Windows speech recognition runs in a child process (see bj_voice::worker): the
@@ -865,7 +882,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                         "text": if quiet { diary::ignored_text(&t.text) } else { json!(t.text.trim()) },
                         "kind": kind, "sure": (t.conf as f64 * 100.0).round() / 100.0, "unsure": matches!(t.check, Check::Unsure { .. }),
                         "unsure_words": if quiet { json!([]) } else { json!(t.unsure) },
-                        "ready_ms": t.latency.as_millis() as u64, "audio_ms": t.audio_ms, "keyed": keyed,
+                        "ready_ms": t.latency.as_millis() as u64, "audio_ms": t.audio_ms, "keyed": keyed, "level_db": (t.level_db as f64).round(),
                         "paused": shared.paused.load(Ordering::SeqCst), "busy": shared.busy.load(Ordering::SeqCst),
                     }),
                 );
@@ -933,6 +950,14 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 };
                 // 3. The answer to a question bungeejump asked ("What should it say?").
                 if let Some(f) = shared.follow_up().filter(|_| !starts_new_task(&words)) {
+                    let playing = t.speakers != bj_voice::echo::Speakers::Quiet;
+                    let unsure = matches!(t.check, Check::Unsure { .. });
+                    let cancel = NO.contains(&s.as_str()) || s == "cancel" || s == "never mind";
+                    if !words.trim().is_empty() && !keyed && !cancel && (!answer_clear(&words, t.conf, unsure, playing) || user_level.far(t.level_db)) {
+                        diary::write("dropped", json!({ "why": "unclear answer", "speakers": playing, "sure": (t.conf as f64 * 100.0).round() / 100.0 }));
+                        shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Ignored });
+                        continue;
+                    }
                     if !words.trim().is_empty() {
                         shared.follow.lock().unwrap().take();
                         shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Command });
@@ -941,6 +966,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                             continue;
                         }
                         beep();
+                        user_level.heard(t.level_db);
                         let id = shared.id();
                         shared.send(Event::VoiceJob { id, intent: words.trim().to_string(), heard_ms: t.latency.as_millis() as u32 });
                         let intent = f.with_answer(&words);
@@ -954,6 +980,12 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                 let held = keyed && shared.talk.load(Ordering::SeqCst) != TALK_FREE;
                 let unsure = matches!(t.check, Check::Unsure { .. });
                 let playing = t.speakers != bj_voice::echo::Speakers::Quiet;
+                // Much quieter than the user's own voice: a TV across the room, people behind.
+                if !keyed && user_level.far(t.level_db) {
+                    diary::write("dropped", json!({ "why": "far", "speakers": playing, "level_db": (t.level_db as f64).round() }));
+                    shared.send(Event::Heard { text: t.text.clone(), kind: HeardKind::Ignored });
+                    continue;
+                }
                 if !held && !hands_free_takes(&t.heard, &t.text, t.conf, unsure, playing) {
                     diary::write("dropped", json!({ "why": "unclear", "speakers": playing, "sure": (t.conf as f64 * 100.0).round() / 100.0 }));
                     continue;
@@ -1037,6 +1069,7 @@ pub fn spawn_voice(shared: Arc<Shared>, jobs: Sender<Job>, cfg: VoiceConfig, met
                     (Verify::Smart, _) => None,
                 };
                 beep();
+                user_level.heard(t.level_db);
                 let id = shared.id();
                 shared.active.lock().unwrap().push((id, cmd.clone(), Instant::now()));
                 shared.send(Event::VoiceJob { id, intent: cmd.clone(), heard_ms: t.latency.as_millis() as u32 });
@@ -1245,6 +1278,13 @@ mod tests {
         assert!(!hands_free_takes(&other("what happened buddy"), "Hi! What happened, buddy?", 0.63, false, false));
         assert!(!hands_free_takes(&other("lovely"), "Lovely.", 0.49, false, false));
         assert!(!hands_free_takes(&other("what"), "What?", 0.66, false, false));
+        // Answers to an open question (from a real session's diary): noise words are not answers.
+        assert!(!answer_clear("Tupagun.", 0.35, false, false));
+        assert!(!answer_clear("Book.", 0.59, false, false));
+        assert!(answer_clear("Ravi.", 0.82, false, false));
+        assert!(answer_clear("Say welcome to the team.", 0.7, false, false));
+        assert!(!answer_clear("Say welcome to the team.", 0.7, true, false));
+        assert!(!answer_clear("Say welcome to the team.", 0.65, false, true));
         // A video playing: an unsure command needs a better score, chatter a much better one.
         assert!(!hands_free_takes(&cmd("go on"), "Go on.", 0.56, true, true));
         assert!(hands_free_takes(&cmd("open youtube"), "Open YouTube.", 0.92, false, true));

@@ -178,7 +178,7 @@ pub fn serve(args: &[String]) -> ! {
                 Check::Unsure { alt } => ("U", alt.as_deref()),
             };
             say(format!(
-                "T\t{kind}\t{}\t{}\t{}\t{check}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "T\t{kind}\t{}\t{}\t{}\t{check}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}",
                 esc(heard),
                 esc(&t.text),
                 t.conf,
@@ -192,7 +192,8 @@ pub fn serve(args: &[String]) -> ! {
                     Speakers::Quiet => "Q",
                     Speakers::Playing => "P",
                     Speakers::Only => "O",
-                }
+                },
+                t.level_db
             ));
         }
     }
@@ -241,6 +242,7 @@ fn parse_transcript(f: &[&str]) -> Option<Transcript> {
             Some(&"O") => Speakers::Only,
             _ => Speakers::Quiet,
         },
+        level_db: f.get(12).and_then(|v| v.parse().ok()).unwrap_or(-90.0),
     })
 }
 

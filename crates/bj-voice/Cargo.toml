@@ -9,6 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 cpal = "0.18"
 whisper-rs = "0.16"
+nnnoiseless = { version = "0.5", default-features = false }
 
 [features]
 # NVIDIA GPU speech recognition (needs the CUDA toolkit to build and its DLLs to run).

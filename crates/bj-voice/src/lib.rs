@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperVadContext, WhisperVadContextParams};
 
+pub mod denoise;
 pub mod echo;
 pub mod tts;
 pub mod worker;
@@ -135,6 +136,10 @@ pub fn fix_heard(cmd: &str, front: &str) -> String {
         (" status spar ", " status bar "), (" sheds bar ", " status bar "), (" stage bar ", " status bar "),
         (" fig ma ", " figma "), (" figure ma ", " figma "), (" sigma file ", " figma file "), (" pigma ", " figma "),
         (" g mail ", " gmail "), (" jeemail ", " gmail "),
+        // Heard in real use (diary): "make this video full script", "open crow", "book mover tickets".
+        (" full script ", " full screen "), (" full scream ", " full screen "), (" full skin ", " full screen "),
+        (" open crow ", " open chrome "), (" open crome ", " open chrome "), (" open crom ", " open chrome "),
+        (" mover tickets ", " movie tickets "), (" mover ticket ", " movie ticket "),
     ];
     for (a, b) in SAME {
         while let Some(i) = t.find(a) {
@@ -726,6 +731,47 @@ impl Transcriber {
     }
 }
 
+/// How much quieter than the user's usual voice a sentence may be before it counts as someone or
+/// something farther away (a TV across the room, people talking behind): such sentences are not
+/// taken as commands unless the talk key is held.
+pub const FAR_DB: f32 = 14.0;
+
+/// The user's usual speaking level at the microphone, learned from the sentences that were acted on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UserLevel {
+    level: f32,
+    n: u32,
+    last: Option<Instant>,
+}
+
+impl UserLevel {
+    /// A sentence of the user's (acted on, or said with the talk key held) at this level.
+    pub fn heard(&mut self, db: f32) {
+        if !(-85.0..0.0).contains(&db) {
+            return;
+        }
+        let now = self.current(Instant::now());
+        self.level = match (self.n, now) {
+            (0, _) | (_, None) => db,
+            (_, Some(l)) => l + (db - l) * 0.25,
+        };
+        self.n += 1;
+        self.last = Some(Instant::now());
+    }
+
+    /// The level now: it drifts down 2 dB a minute since the user was last heard, so a user who
+    /// moves away from the microphone is not shut out for long.
+    fn current(&self, now: Instant) -> Option<f32> {
+        let last = self.last?;
+        Some(self.level - 2.0 * now.saturating_duration_since(last).as_secs_f32() / 60.0)
+    }
+
+    /// True when this level is far below the user's own (after 3 sentences to learn from).
+    pub fn far(&self, db: f32) -> bool {
+        self.n >= 3 && db > -200.0 && self.current(Instant::now()).is_some_and(|l| db < l - FAR_DB)
+    }
+}
+
 /// Silero neural voice activity detection (whisper.cpp's port). Unlike a loudness gate it ignores
 /// fans, typing, music and traffic, so only speech reaches Whisper.
 pub struct Vad {
@@ -770,6 +816,8 @@ pub struct Utterance {
     pub speech_ms: u32,
     /// Whether the computer's speakers were playing meanwhile (see [`echo`]).
     pub speakers: echo::Speakers,
+    /// Loudest part of the speech (dB full scale, smoothed over ~0.1 s).
+    pub level_db: f32,
 }
 
 impl Utterance {
@@ -790,12 +838,38 @@ pub struct VadConfig {
     pub min_ms: u32,
     /// Silero: speech starts above this probability and continues above `threshold - 0.15`.
     pub threshold: f32,
+    /// Take steady room noise out (RNNoise) before the speech detector listens.
+    pub denoise: bool,
+    /// Give Whisper the cleaned sound too (else the microphone's own sound).
+    pub clean_asr: bool,
+    /// Silero: a sentence starts only this many dB above the room's usual level (the median of
+    /// the last few seconds outside sentences), so far-off voices (a TV, people across the room)
+    /// do not open one. 0 turns the check off.
+    pub snr_db: f32,
+    /// Silero: inside a sentence, sound this many dB below the speaker's own loudest part counts as
+    /// silence, so quieter voices behind the user do not keep the sentence going. 0 turns it off.
+    pub drop_db: f32,
+    /// Silero: a voice this many dB louder than the sentence so far, after half a second of it,
+    /// starts the sentence over (the user speaking over quieter talk).
+    pub restart_db: f32,
 }
 
 impl Default for VadConfig {
     fn default() -> Self {
         let silence_ms = std::env::var("BJ_VOICE_SILENCE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
-        VadConfig { silence_ms, margin_db: 10.0, max_ms: 12_000, min_ms: 250, threshold: 0.5 }
+        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok());
+        VadConfig {
+            silence_ms,
+            margin_db: 10.0,
+            max_ms: 12_000,
+            min_ms: 250,
+            threshold: env("BJ_VOICE_VAD_THR").unwrap_or(0.5),
+            denoise: env("BJ_VOICE_DENOISE").is_none_or(|v| v != 0.0),
+            clean_asr: env("BJ_VOICE_CLEAN_ASR").is_some_and(|v| v != 0.0),
+            snr_db: env("BJ_VOICE_SNR_DB").unwrap_or(10.0),
+            drop_db: env("BJ_VOICE_DROP_DB").unwrap_or(10.0),
+            restart_db: env("BJ_VOICE_RESTART_DB").unwrap_or(6.0),
+        }
     }
 }
 
@@ -804,7 +878,19 @@ pub struct Segmenter {
     cfg: VadConfig,
     vad: Option<Vad>,
     floor_db: f32,
+    denoiser: Option<denoise::Denoiser>,
+    /// Microphone samples not yet scored, and the same samples cleaned (same length when the
+    /// denoiser is off; it lags by under 10 ms when on).
+    raw: Vec<f32>,
     pending: Vec<f32>,
+    /// Levels (dB) of recent frames outside sentences: the room's usual level is their median.
+    recent_db: std::collections::VecDeque<f32>,
+    /// The loudest part of the sentence in progress (dB, smoothed over 3 frames).
+    peak_db: f32,
+    last3: [f32; 3],
+    /// Where a much louder voice (the user) began inside a sentence that quieter talk had opened:
+    /// the sentence is cut to start there.
+    restart: Option<usize>,
     preroll: std::collections::VecDeque<f32>,
     current: Option<Vec<f32>>,
     speech_run: u32,
@@ -822,11 +908,18 @@ pub struct Segmenter {
 
 impl Segmenter {
     pub fn new(cfg: VadConfig, vad: Option<Vad>) -> Segmenter {
+        let denoiser = cfg.denoise.then(denoise::Denoiser::default);
         Segmenter {
             cfg,
             vad,
             floor_db: -60.0,
+            denoiser,
+            raw: Vec::new(),
             pending: Vec::new(),
+            recent_db: Default::default(),
+            peak_db: -90.0,
+            last3: [-90.0; 3],
+            restart: None,
             preroll: Default::default(),
             current: None,
             speech_run: 0,
@@ -846,12 +939,15 @@ impl Segmenter {
     /// End the sentence in progress now (the talk key was let go). None if nothing was said.
     pub fn cut(&mut self) -> Option<Utterance> {
         let mut audio = self.current.take()?;
+        if let Some(r) = self.restart.take() {
+            audio.drain(..r.min(audio.len()));
+        }
         let keep = (self.silence_run as usize * FRAME).saturating_sub(RATE * 15 / 100);
         audio.truncate(audio.len() - keep.min(audio.len()));
         self.speech_run = 0;
         self.silence_run = 0;
         let speech_ms = self.speech_frames * FRAME_MS;
-        ((audio.len() * 1000 / RATE) as u32 >= self.cfg.min_ms && speech_ms >= 160).then(|| Utterance { audio, ended: self.last_speech, cut: Instant::now(), speech_ms, speakers: Default::default() })
+        ((audio.len() * 1000 / RATE) as u32 >= self.cfg.min_ms && speech_ms >= 160).then(|| Utterance { audio, ended: self.last_speech, cut: Instant::now(), speech_ms, speakers: Default::default(), level_db: self.peak_db })
     }
 
     /// The utterance heard so far (while in speech), for live captions.
@@ -866,10 +962,16 @@ impl Segmenter {
     /// Feed 16 kHz samples; returns finished utterances.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Utterance> {
         let mut out = Vec::new();
-        self.pending.extend_from_slice(samples);
+        self.raw.extend_from_slice(samples);
+        match &mut self.denoiser {
+            Some(d) => self.pending.extend(d.push(samples).0),
+            None => self.pending.extend_from_slice(samples),
+        }
         let mut off = 0;
         while self.pending.len() - off >= FRAME {
             let frame: Vec<f32> = self.pending[off..off + FRAME].to_vec();
+            // What Whisper gets: the cleaned frame, or the microphone's own sound at the same place.
+            let keep: Vec<f32> = if self.cfg.clean_asr || self.denoiser.is_none() { frame.clone() } else { self.raw[off..off + FRAME].to_vec() };
             off += FRAME;
             let rms = (frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
             let db = 20.0 * rms.max(1e-9).log10();
@@ -880,7 +982,41 @@ impl Segmenter {
                     let p = v.frame(&frame);
                     self.prob = p;
                     let thr = if active { self.cfg.threshold - 0.15 } else { self.cfg.threshold };
-                    p >= thr && db > -70.0
+                    self.last3 = [self.last3[1], self.last3[2], db];
+                    let smooth = 10.0 * (self.last3.iter().map(|d| 10f32.powf(d / 10.0)).sum::<f32>() / 3.0).max(1e-12).log10();
+                    // Talk key held: the user is speaking on purpose, no level checks.
+                    let loud = if self.hold {
+                        true
+                    } else if active {
+                        // A much louder voice after at least half a second of quieter talk: the user
+                        // speaking over a TV or other people. Their sentence starts here.
+                        let len = self.current.as_ref().map_or(0, |b| b.len());
+                        if self.cfg.drop_db > 0.0 && p >= thr && smooth > self.peak_db + self.cfg.restart_db && len >= RATE / 2 {
+                            self.restart = Some(len.saturating_sub(FRAME * 2 + RATE / 4));
+                            self.peak_db = smooth;
+                            self.speech_frames = 1;
+                        }
+                        // Far quieter than the speaker's own voice: someone else, or the room.
+                        self.cfg.drop_db <= 0.0 || db >= self.peak_db - self.cfg.drop_db
+                    } else {
+                        self.recent_db.push_back(db);
+                        while self.recent_db.len() > 125 {
+                            self.recent_db.pop_front();
+                        }
+                        let usual = if self.recent_db.len() < 30 {
+                            -90.0
+                        } else {
+                            let mut v: Vec<f32> = self.recent_db.iter().copied().collect();
+                            v.sort_by(|a, b| a.total_cmp(b));
+                            v[v.len() / 2]
+                        };
+                        self.cfg.snr_db <= 0.0 || db >= usual + self.cfg.snr_db
+                    };
+                    let s = p >= thr && db > -70.0 && loud;
+                    if s {
+                        self.peak_db = if active { self.peak_db.max(smooth) } else { smooth.max(db - 3.0) };
+                    }
+                    s
                 }
                 None => {
                     let s = db > self.floor_db + self.cfg.margin_db && db > -55.0;
@@ -898,12 +1034,13 @@ impl Segmenter {
             };
             match &mut self.current {
                 None => {
-                    self.preroll.extend(frame.iter());
+                    self.preroll.extend(keep.iter());
                     while self.preroll.len() > RATE * 3 / 10 {
                         self.preroll.pop_front();
                     }
                     self.speech_run = if speech { self.speech_run + 1 } else { 0 };
                     if self.speech_run >= 2 {
+                        self.restart = None;
                         self.current = Some(self.preroll.drain(..).collect());
                         self.silence_run = 0;
                         self.speech_frames = self.speech_run;
@@ -911,7 +1048,7 @@ impl Segmenter {
                     }
                 }
                 Some(buf) => {
-                    buf.extend_from_slice(&frame);
+                    buf.extend_from_slice(&keep);
                     if speech {
                         self.silence_run = 0;
                         self.speech_frames += 1;
@@ -923,19 +1060,23 @@ impl Segmenter {
                     let max_ms = if self.hold { self.cfg.max_ms.max(30_000) } else { self.cfg.max_ms };
                     if (!self.hold && self.silence_run * FRAME_MS >= self.cfg.silence_ms) || len_ms >= max_ms {
                         let mut audio = self.current.take().unwrap();
+                        if let Some(r) = self.restart.take() {
+                            audio.drain(..r.min(audio.len()));
+                        }
                         // Drop most of the trailing silence (keep 150 ms).
                         let keep = (self.silence_run as usize * FRAME).saturating_sub(RATE * 15 / 100);
                         audio.truncate(audio.len() - keep.min(audio.len()));
                         self.speech_run = 0;
                         let speech_ms = self.speech_frames * FRAME_MS;
                         if (audio.len() * 1000 / RATE) as u32 >= self.cfg.min_ms && speech_ms >= 160 {
-                            out.push(Utterance { audio, ended: self.last_speech, cut: Instant::now(), speech_ms, speakers: Default::default() });
+                            out.push(Utterance { audio, ended: self.last_speech, cut: Instant::now(), speech_ms, speakers: Default::default(), level_db: self.peak_db });
                         }
                     }
                 }
             }
         }
         self.pending.drain(..off);
+        self.raw.drain(..off);
         out
     }
 }
@@ -1179,7 +1320,7 @@ fn model_dirs(repo: &Path) -> Vec<PathBuf> {
 /// large-v3-turbo when the GPU build is in use, else small.en / base.en.
 pub fn find_model(explicit: Option<&str>, repo: &Path) -> Result<PathBuf> {
     let names: &[&str] = if GPU_BUILD {
-        &["ggml-large-v3-turbo-q5_0.bin", "ggml-large-v3-turbo.bin", "ggml-small.en.bin", "ggml-base.en.bin"]
+        &["ggml-large-v3-turbo-q8_0.bin", "ggml-large-v3-turbo.bin", "ggml-large-v3-turbo-q5_0.bin", "ggml-small.en.bin", "ggml-base.en.bin"]
     } else {
         &["ggml-small.en.bin", "ggml-base.en.bin", "ggml-large-v3-turbo-q5_0.bin"]
     };
@@ -1234,6 +1375,8 @@ pub struct Transcript {
     pub unsure: Vec<String>,
     /// The speakers were playing while it was said (a video, music): it may be their sound.
     pub speakers: echo::Speakers,
+    /// How loud the speech was at the microphone (dB full scale; see [`Utterance::level_db`]).
+    pub level_db: f32,
 }
 
 #[derive(Clone)]
@@ -1532,6 +1675,7 @@ impl Listener {
                     audio_ms: (u.audio.len() * 1000 / RATE) as u32,
                     unsure: r.unsure,
                     speakers: u.speakers,
+                    level_db: u.level_db,
                 });
             }
         });
@@ -1644,6 +1788,20 @@ mod tests {
         assert!(differing_words("Bungee, open Figma", "Bungie open figma").is_empty());
     }
     #[test]
+    fn far_voices() {
+        let mut u = UserLevel::default();
+        assert!(!u.far(-60.0), "nothing learned yet");
+        for db in [-18.0, -20.0, -17.0] {
+            u.heard(db);
+        }
+        assert!(!u.far(-24.0));
+        assert!(!u.far(-31.0));
+        assert!(u.far(-36.0));
+        u.heard(-120.0); // not a level
+        assert!(u.far(-36.0));
+    }
+
+    #[test]
     fn wake_word() {
         assert_eq!(parse_wake("Bungee, open Spotify."), Heard::Command("open spotify".into()));
         assert_eq!(parse_wake("Hey Bungie, set volume to 30%."), Heard::Command("set volume to 30%".into()));
@@ -1753,6 +1911,9 @@ mod tests {
         other("I went to the market and it was crowded.");
         other("Thank you, gentlemen.");
         // Misheard words, fixed.
+        assert_eq!(fix_heard("make this video full script", ""), "make this video full screen");
+        assert_eq!(fix_heard("open crow", ""), "open chrome");
+        assert_eq!(fix_heard("book mover tickets", ""), "book movie tickets");
         assert_eq!(fix_heard("open charge gpt", ""), "open chatgpt");
         assert_eq!(fix_heard("open charged gpt again", ""), "open chatgpt again");
         assert_eq!(fix_heard("align the status quo to the top", "Figma"), "align the status bar to the top");
@@ -1767,7 +1928,7 @@ mod tests {
 
     #[test]
     fn holding_the_key_keeps_the_sentence_and_letting_go_ends_it() {
-        let mut s = Segmenter::new(VadConfig { silence_ms: 400, margin_db: 10.0, max_ms: 12000, min_ms: 250, threshold: 0.5 }, None);
+        let mut s = Segmenter::new(VadConfig { silence_ms: 400, margin_db: 10.0, max_ms: 12000, min_ms: 250, threshold: 0.5, denoise: false, ..VadConfig::default() }, None);
         let quiet: Vec<f32> = (0..RATE).map(|i| ((i * 7919) % 100) as f32 / 100000.0).collect();
         let tone: Vec<f32> = (0..RATE).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
         s.hold = true;
@@ -1783,7 +1944,7 @@ mod tests {
 
     #[test]
     fn segmenter_cuts_speech() {
-        let mut s = Segmenter::new(VadConfig { silence_ms: 400, margin_db: 10.0, max_ms: 12000, min_ms: 250, threshold: 0.5 }, None);
+        let mut s = Segmenter::new(VadConfig { silence_ms: 400, margin_db: 10.0, max_ms: 12000, min_ms: 250, threshold: 0.5, denoise: false, ..VadConfig::default() }, None);
         let quiet: Vec<f32> = (0..RATE).map(|i| ((i * 7919) % 100) as f32 / 100000.0).collect();
         let tone: Vec<f32> = (0..RATE).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
         assert!(s.push(&quiet).is_empty());
