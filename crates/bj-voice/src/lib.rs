@@ -1127,9 +1127,22 @@ pub fn open_mic(name: Option<&str>, tx: Sender<Vec<f32>>, mute: Arc<AtomicBool>,
         ($t:ty, $conv:expr) => {{
             let tx = tx.clone();
             let mute = mute.clone();
+            // How many samples a second the device really delivers: dropped packets show up as
+            // fewer than its rate, and garble words.
+            let (mut got, mut since) = (0usize, None::<Instant>);
             dev.build_input_stream::<$t, _, _>(
                 cfg.clone(),
                 move |data: &[$t], _| {
+                    let t0 = *since.get_or_insert_with(Instant::now);
+                    got += data.len() / ch;
+                    let secs = t0.elapsed().as_secs_f64();
+                    if secs >= 30.0 {
+                        let real = got as f64 / secs;
+                        if (real - rate as f64).abs() > rate as f64 * 0.01 || std::env::var_os("BJ_VOICE_METER").is_some() {
+                            eprintln!("[voice] microphone delivered {real:.0} samples/s, expected {rate} ({:.1}% of the sound lost)", (1.0 - real / rate as f64).max(0.0) * 100.0);
+                        }
+                        (got, since) = (0, Some(Instant::now()));
+                    }
                     if mute.load(Ordering::Relaxed) {
                         return;
                     }

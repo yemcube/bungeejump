@@ -114,6 +114,7 @@ const USAGE: &str = "bungeejump CLI
   bj parse \"…\"                  show how a command would be handled, do nothing
   bj listen [--wake] [--file X.wav] [--dry] [--mic NAME] [--cpu]   voice mode
   bj listen --mics                list microphones
+  bj listen --mic-check [--mic N] check the microphone for lost sound (20 s)
   bj digest [--title T]           print what the AI sees on screen
   bj run PROGRAM.jsonl            run saved steps
   bj mcp                          MCP server (stdio)
@@ -214,6 +215,27 @@ fn real_main() -> Result<()> {
             return Ok(());
         }
         _ => {}
+    }
+    // Check the microphone alone: how much sound it really delivers (dropped packets garble
+    // words). Nothing is transcribed or run.
+    if args[0] == "listen" && flag(&mut args, "--mic-check") {
+        let mic = opt(&mut args, "--mic");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mute = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_stream, label) = bj_voice::open_mic(mic.as_deref(), tx, mute, lost)?;
+        println!("listening to {label} for 20 s (nothing is recorded or sent)...");
+        let t0 = std::time::Instant::now();
+        let (mut n, mut peak) = (0usize, 0f32);
+        while t0.elapsed() < std::time::Duration::from_secs(20) {
+            if let Ok(c) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                n += c.len();
+                peak = c.iter().fold(peak, |m, x| m.max(x.abs()));
+            }
+        }
+        let real = n as f64 / t0.elapsed().as_secs_f64();
+        println!("got {real:.0} samples/s of 16000 ({:.1}% lost), loudest {:.0} dBFS", (1.0 - real / 16000.0).max(0.0) * 100.0, 20.0 * peak.max(1e-9).log10());
+        return Ok(());
     }
     if args[0] == "listen" && flag(&mut args, "--mics") {
         for m in bj_voice::input_devices() {
