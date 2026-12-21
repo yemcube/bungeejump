@@ -137,6 +137,10 @@ fn real_main() -> Result<()> {
         eprintln!("{USAGE}");
         return Ok(());
     }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("bj {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if args[0] == "parse" {
         // How a command would be handled, without doing anything.
         let intent = args[1..].join(" ");
@@ -247,6 +251,12 @@ fn real_main() -> Result<()> {
             cpu: flag(&mut args, "--cpu"),
         };
         return listen::run(p.as_mut(), la);
+    }
+
+    // An option this CLI does not know ("--verbose", a typo) is never a request: run as one, it
+    // would go to the AI with whatever window is in front.
+    if let Some(bad) = args.iter().find(|a| a.starts_with('-') && a.len() > 1 && !a.contains(' ') && *a != "--think") {
+        bail!("unknown option {bad} (bj --help lists them)");
     }
 
     match args[0].as_str() {
