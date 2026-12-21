@@ -71,6 +71,15 @@ def key(vk_seq):
         for vk in reversed(vks): u32.keybd_event(vk, 0, 2, 0)
         time.sleep(0.15)
 
+def front_title():
+    """The window in front now (to tell a lost focus from a bug when a case fails)."""
+    import ctypes
+    u = ctypes.windll.user32
+    h = u.GetForegroundWindow()
+    b = ctypes.create_unicode_buffer(256)
+    u.GetWindowTextW(h, b, 256)
+    return b.value[:60]
+
 def case_digest(d):
     e, h = start(d)
     try:
@@ -85,7 +94,7 @@ def case_digest(d):
         r = subprocess.run([BJ, "digest", "--title", "PopTest"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env_for(d, e.pid), timeout=30)
         txt = r.stdout
         ok = "Row Charlie" in txt and not any(l.endswith("(its items follow)\"") for l in txt.splitlines()[-1:])
-        return ok, f"options_listed={'Row Charlie' in txt}"
+        return ok, f"options_listed={'Row Charlie' in txt}" + ("" if ok else f" front={front_title()!r}")
     finally:
         e.kill()
 
@@ -98,7 +107,7 @@ def case_ai(d, intent, want_title):
         t = [x[1] for x in title_of(e.pid)]
         last = (r.stderr.strip().splitlines() or ["?"])[-1]
         ok = any(want_title in x for x in t)
-        return ok, f"titles={t} | {last[:140]}"
+        return ok, f"titles={t} | {last[:140]}" + ("" if ok else f" | front={front_title()!r}")
     finally:
         e.kill()
 
@@ -118,6 +127,8 @@ for rnd in range(ROUNDS):
             ok, info = False, repr(ex)
         total += 1; fails += not ok
         print(f"{'PASS' if ok else 'FAIL'} r{rnd+1} {name:<46} {info}", flush=True)
-        time.sleep(1); shutil.rmtree(d, ignore_errors=True)
+        time.sleep(1)
+        if not os.environ.get("BJ_KEEP"): shutil.rmtree(d, ignore_errors=True)
+        else: print("   kept", d)
 print(f"=== {total-fails}/{total} passed")
 sys.exit(1 if fails else 0)

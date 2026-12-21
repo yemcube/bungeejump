@@ -629,6 +629,44 @@ fn pats() -> &'static Patterns {
     })
 }
 
+/// "close orbit player", "close quill sketch and orbit player", "quit A, B and C": the app names
+/// of a close request the rules above leave to the planner (a name with a word like "player" in
+/// it, or several names). The caller acts only if every name is an open app (see
+/// [`names_open_app`]). Returns (names, all windows of each).
+pub fn close_names(intent: &str) -> Option<(Vec<String>, bool)> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let r = R.get_or_init(|| re(r"^(close|shut|quit|exit)\s+(?:the\s+|both\s+|all\s+(?:the\s+)?)?(.+?)(?:\s+(windows?|apps?|completely))?$"));
+    let s = intent.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let c = r.captures(&s)?;
+    let all = matches!(&c[1], "quit" | "exit") || c.get(3).is_some_and(|m| m.as_str().starts_with("window") || m.as_str() == "completely");
+    let list = c[2].replace(", and ", ",").replace(" and ", ",");
+    let mut names = vec![];
+    for n in list.split(',') {
+        let n = n.trim().trim_start_matches("the ").trim();
+        if ["this ", "that ", "these ", "those "].iter().any(|d| n.starts_with(d)) {
+            return None;
+        }
+        let n = window_words(n)?;
+        if n.split_whitespace().count() > 3 {
+            return None;
+        }
+        names.push(n);
+    }
+    (!names.is_empty()).then_some((names, all))
+}
+
+/// Is `name` the app of an open window: its process ("spotify" for Spotify.exe) or the app part
+/// of its title ("Doc1 - Orbit Player", "Media Player")? Not a word inside a page's title
+/// ("Chat | Microsoft Teams" is not "chat").
+pub fn names_open_app(name: &str, title: &str, process: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    let proc = process.to_lowercase();
+    let proc = proc.trim_end_matches(".exe");
+    let t = title.to_lowercase();
+    let seg = t.rsplit(['-', '|', '\u{2014}', '\u{2013}']).next().unwrap_or("").trim().to_string();
+    !n.is_empty() && (proc == n.replace(' ', "") || t.trim() == n || seg == n || seg.ends_with(&format!(" {n}")))
+}
+
 /// Verbs a new step of a spoken series starts with ("open Paint and then draw a house").
 const STEP_VERBS: &[&str] = &["open", "launch", "start", "close", "quit", "exit", "go", "switch", "search", "play", "pause",
     "resume", "type", "write", "press", "hit", "click", "tap", "select", "scroll", "zoom", "minimize", "minimise", "maximize",
@@ -983,6 +1021,15 @@ mod tests {
 
     #[test]
     fn series() {
+        assert_eq!(close_names("close orbit player"), Some((vec!["orbit player".to_string()], false)));
+        assert_eq!(close_names("close quill sketch and orbit player"), Some((vec!["quill sketch".to_string(), "orbit player".to_string()], false)));
+        assert_eq!(close_names("quit spotify, teams and zoom"), Some((vec!["spotify".to_string(), "teams".to_string(), "zoom".to_string()], true)));
+        assert_eq!(close_names("close this video player"), None);
+        assert!(names_open_app("orbit player", "Doc1 - Orbit Player", "orbitplayer.exe"));
+        assert!(names_open_app("media player", "Media Player", "Microsoft.Media.Player.exe"));
+        assert!(names_open_app("teams", "Chat | Microsoft Teams", "ms-teams.exe"));
+        assert!(!names_open_app("chat", "Chat | Microsoft Teams", "ms-teams.exe"));
+        assert!(!names_open_app("video player", "Funny cats - YouTube - Google Chrome", "chrome.exe"));
         assert_eq!(split_series("close it and open paint"), ["close it", "open paint"]);
         assert_eq!(split_series("open notepad, then type hello"), ["open notepad", "type hello"]);
         assert_eq!(split_series("open paint and then draw a house"), ["open paint", "draw a house"]);

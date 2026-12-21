@@ -183,6 +183,30 @@ fn run_command_in(
         }
     }
     let mut simple = reflex::parse(intent);
+    // "close orbit player", "close Spotify and Teams": closing apps that are open, by name, needs
+    // no model call.
+    if simple.is_none() && ex.opts.mode == Mode::Act {
+        if let Some((names, all)) = reflex::close_names(intent) {
+            let wins = ex.p.windows().unwrap_or_default();
+            if names.iter().all(|n| wins.iter().any(|w| reflex::names_open_app(n, &w.title, &w.process))) {
+                ex.trace.ev("close_names", json!({ "names": names, "all": all }));
+                if names.len() == 1 {
+                    simple = Some(reflex::Reflex::Close { app: Some(names[0].clone()), all });
+                } else {
+                    for n in &names {
+                        let r = reflex::Reflex::Close { app: Some(n.clone()), all };
+                        let out = ex.run_reflex(&r, &format!("close {n}"), None, t_submit)?;
+                        ex.did.push(format!("close {n} ({})", if matches!(out, Outcome::Done) { "done" } else { "not done" }));
+                        if !matches!(out, Outcome::Done) {
+                            return Ok((out, "simple"));
+                        }
+                    }
+                    ex.route = "simple";
+                    return Ok((Outcome::Done, "simple"));
+                }
+            }
+        }
+    }
     // A spoken series ("close it and open Paint", "open Notepad, then type hello"): the leading steps
     // that are simple commands run on their own, with no model call; whatever follows goes to the
     // planner as one request (it may point back: "...and align that to the top").
@@ -444,6 +468,9 @@ pub struct Executor<'a> {
     last_svg_file: Option<std::path::PathBuf>,
     /// What this request did, in words, for the running memory of the session ([`recent`]).
     did: Vec<String>,
+    /// Text typed in this request, by window: typing the same text into the same window again is
+    /// refused (see `Op::Type`).
+    typed: Vec<(isize, String)>,
     /// The window the request worked in (for the running memory).
     worked_in: Option<String>,
     /// Confirmations the user already gave in this request: the same question is not asked twice.
@@ -502,6 +529,7 @@ impl<'a> Executor<'a> {
             camera_pre: None,
             last_svg_file: None,
             did: vec![],
+            typed: vec![],
             worked_in: None,
             approved: Default::default(),
             saw_canvas: false,
@@ -1067,11 +1095,27 @@ impl<'a> Executor<'a> {
             }
             Op::Scroll { target, down, amount } => via = self.perform(target, Action::Scroll { down: *down, amount: *amount })?,
             Op::Type(text) => {
+                // Many apps never show typed text where it can be read (canvas editors, some
+                // Electron and Tk apps): the planner then sees no change and types it again. Once
+                // per window, unless the request says to repeat it.
+                let fg = self.p.foreground_window().map(|w| w.handle).unwrap_or(0);
+                let key = text.trim().to_lowercase();
+                let repeat = ["again", "twice", "times", "repeat"].iter().any(|w| self.intent_lc.contains(w))
+                    || (!key.is_empty() && self.intent_lc.matches(key.as_str()).count() >= 2);
+                if !key.is_empty() && !repeat && self.typed.iter().any(|(h, t)| *h == fg && *t == key) {
+                    bail!("already typed “{}” in this window during this request; it is there even if the SCREEN does not show it (this app's text cannot be read). Do not type it again: go on with the next part, or reply {{\"done\":{{}}}} if nothing is left", short(text, 40));
+                }
                 self.p.inject_text(text)?;
+                self.typed.push((fg, key));
                 self.note_text_target();
                 via = "unicode";
             }
             Op::Key(k) => {
+                // Text was cleared or undone: typing it again is a new edit.
+                let kl = k.to_lowercase();
+                if ["ctrl+a", "backspace", "delete", "ctrl+z", "ctrl+x"].iter().any(|c| kl.contains(c)) {
+                    self.typed.clear();
+                }
                 self.p.inject_keys(k)?;
                 if self.pointer_unchecked {
                     // A tool shortcut between pointer steps: let the app switch tools first.
@@ -1090,8 +1134,26 @@ impl<'a> Executor<'a> {
                 via = "menu";
             }
             Op::OpenApp { name, fresh } => {
-                let new_window = self.p.launch(name)?;
-                via = if new_window { "launch_new_window" } else { "launch_existing" };
+                // "Launch or switch to": with no new document asked for, an open window of the app
+                // is used ("write hello in Zeta Notes" while it is open), not a second copy.
+                let open = if *fresh {
+                    None
+                } else {
+                    let mut v = self.p.app_windows(name).unwrap_or_default();
+                    if v.is_empty() {
+                        v = self.windows_like(name).unwrap_or_default();
+                    }
+                    v.into_iter().next()
+                };
+                let new_window = match &open {
+                    Some(w) => {
+                        self.p.activate(w)?;
+                        self.allowed_pids.insert(w.pid);
+                        false
+                    }
+                    None => self.p.launch(name)?,
+                };
+                via = if open.is_some() { "switched_existing" } else if new_window { "launch_new_window" } else { "launch_existing" };
                 // launch() activates the app's window; that process becomes part of this run.
                 if let Ok(w) = self.p.foreground_window() {
                     if w.handle != fg_before {
@@ -1114,7 +1176,7 @@ impl<'a> Executor<'a> {
                         }
                     }
                 }
-                if s.then.is_none() {
+                if s.then.is_none() && open.is_none() {
                     self.wait_until(Duration::from_secs(8), |me| {
                         Ok(me.p.foreground_window().map(|w| w.handle != fg_before).unwrap_or(false))
                     })?;
@@ -1667,6 +1729,12 @@ impl<'a> Executor<'a> {
                             let tabs = self.browser_tabs(None)?;
                             if let Some(t) = pick_tab(app, &tabs, 0.88) {
                                 return self.switch_tab(&tabs[t]);
+                            }
+                            // Heard a little wrong ("switch to orbit layer"): the open app whose name
+                            // sounds like it, before starting another copy of it.
+                            if let Some(w) = self.windows_like(app)?.into_iter().next() {
+                                self.p.activate(&w)?;
+                                return Ok(format!("switched to \"{}\"", w.title));
                             }
                             match route_open(self.p, app) {
                                 OpenRoute::Url(url) => {
@@ -2293,6 +2361,8 @@ impl<'a> Executor<'a> {
         let mut budget = self.opts.max_calls;
         let mut time_limit = self.opts.max_time;
         let mut verify_forced = false;
+        let mut click_checked = false;
+        let mut stages_checked = false;
         let mut round_sigs: Vec<String> = vec![];
         let mut repeats = 0u32;
         self.pointer_unchecked = false;
@@ -2646,7 +2716,9 @@ impl<'a> Executor<'a> {
                     }
                     progress.push(
                         "NOTE: you just ran exactly the same steps as an earlier round. Do not run them again. \
-                         If the SCREEN shows the request is done, reply {\"done\":{}}; otherwise try a different way."
+                         If the SCREEN shows the request is done, reply {\"done\":{}}; otherwise try a different way. \
+                         Some apps hide their text area from the SCREEN list: to write in one, click_at the middle of \
+                         its window, then type."
                             .into(),
                     );
                 }
@@ -2667,6 +2739,35 @@ impl<'a> Executor<'a> {
                         );
                         self.trace.ev("verify_pointer", json!({}));
                         continue;
+                    }
+                    // A plan in stages that stops part-way ("write hello in A, then switch to B and
+                    // write world" ending after A): the later stages are sent back once.
+                    if !stages_checked && self.opts.mode == Mode::Act && self.plan.len() >= 2 && self.at >= 1 && self.at < self.plan.len() {
+                        stages_checked = true;
+                        let left: Vec<String> = self.plan[self.at..].iter().enumerate().map(|(i, st)| format!("{}. {st}", self.at + i + 1)).collect();
+                        budget = budget.max((call + 1 + left.len() as u32 * 2).min(PLAN_MAX_CALLS).max(call + 2));
+                        progress.push(format!(
+                            "NOT DONE YET: you are at stage {} of your plan and these stages are not done: {}. Do them now (emit {{\"at\":N}} as you reach each). \
+                             Reply {{\"done\":{{}}}} only if the SCREEN shows one of them is already done or not needed.",
+                            self.at, left.join("; ")
+                        ));
+                        self.trace.ev("stages_not_done", json!({ "at": self.at, "stages": self.plan.len() }));
+                        continue;
+                    }
+                    // "click Hidden Item under More options": showing the item is not clicking it.
+                    if !click_checked && self.opts.mode == Mode::Act {
+                        click_checked = true;
+                        if let Some(t) = click_target(intent) {
+                            if !self.did.iter().any(|d| names_in(d, &t)) {
+                                budget = budget.max(call + 2);
+                                progress.push(format!(
+                                    "NOT DONE YET: the request is to click “{t}”, and no step has clicked it. If it is on the SCREEN now, press it; \
+                                     reply {{\"done\":{{}}}} only after that."
+                                ));
+                                self.trace.ev("click_not_done", json!({ "target": t }));
+                                continue;
+                            }
+                        }
                     }
                     if let Some(c) = check {
                         self.emit(RunEvent::Status("Checking it worked…".into()));
@@ -3259,4 +3360,45 @@ pub fn points_at_something(intent: &str) -> bool {
     [" that ", " it ", " this ", " these ", " those ", " them ", " again ", " still ", " the same ", " selected ", " selection "]
         .iter()
         .any(|w| i.contains(w))
+}
+
+/// What a "click X" request is about ("click Hidden Item under More options" -> "hidden item"),
+/// when X is a name to find on the screen (not "it", "the first video", "all").
+fn click_target(intent: &str) -> Option<String> {
+    static R: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let r = R.get_or_init(|| {
+        Regex::new(r"^(?:please\s+)?(?:click|press|tap|select|pick|choose|hit)\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+(?:under|in|on|from|inside|within|at)\b.*)?$").unwrap()
+    });
+    let s = intent.trim().trim_end_matches(['.', '!']).to_lowercase();
+    if s.contains('\n') || reflex::split_series(&s).len() > 1 {
+        return None;
+    }
+    let t = r.captures(&s)?[1].trim().to_string();
+    let t = t.trim_end_matches(" button").trim_end_matches(" link").trim().to_string();
+    const VAGUE: &[&str] = &["it", "this", "that", "one", "all", "first", "second", "third", "fourth", "last", "next", "previous", "top", "bottom", "here", "there", "something", "anything"];
+    let words: Vec<&str> = t.split_whitespace().collect();
+    (!words.is_empty() && words.len() <= 5 && !words.iter().any(|w| VAGUE.contains(w))).then_some(t)
+}
+
+/// Does `done` (a step's description) name `target`: every word of 3+ letters in it?
+fn names_in(done: &str, target: &str) -> bool {
+    let d = done.to_lowercase();
+    let words: Vec<&str> = target.split_whitespace().filter(|w| w.len() >= 3).collect();
+    !words.is_empty() && words.iter().all(|w| d.contains(w))
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::*;
+    #[test]
+    fn click_requests_name_their_target() {
+        assert_eq!(click_target("click Hidden Item under More options").as_deref(), Some("hidden item"));
+        assert_eq!(click_target("pick Row Charlie in the row list").as_deref(), Some("row charlie"));
+        assert_eq!(click_target("click the Send button").as_deref(), Some("send"));
+        assert_eq!(click_target("click the first video"), None);
+        assert_eq!(click_target("select all"), None);
+        assert_eq!(click_target("open chrome"), None);
+        assert!(names_in("click “Hidden Item” (hyperlink)", "hidden item"));
+        assert!(!names_in("click “More options”", "hidden item"));
+    }
 }

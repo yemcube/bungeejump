@@ -228,10 +228,38 @@ ran as a request. Now:
 | 13.5 | You talking over that video | Heard | Heard (5/6 when your voice is at least as loud as the video at the mic; 0/3 when much quieter) |
 | 13.6 | The voice and screen-context tests | 113/114, context 52/66 | Unchanged |
 
+## 14. Several apps, one after another
+
+`tests/live/seqtest.py` runs request sequences across three fake apps (Zeta Notes, Orbit Player,
+Quill Sketch). Each is a renamed copy of Python with its own process name, and the test's own app
+list points "open Zeta Notes" at them, so opening one really starts it. Nothing else on the PC can
+be touched (`BJ_TEST_ONLY_PIDS`).
+
+| # | Case | Result |
+|---|---|---|
+| 14.1 | Open 3 apps one after another; the same as one sentence ("open A, then B and then C") | Opened, the last one in front |
+| 14.2 | "open zeta note" (misheard), the same app twice, "open it" then "do it again" | Right app; a second window each time |
+| 14.3 | Switch to the app at the bottom of a stack, a minimized app, a misheard name ("orbit layer"), an app that is not open | Brought to the front / restored / launched. Fixed: a misheard name started a second copy instead of switching |
+| 14.4 | An app with an always-on-top mini window (a mini player): "close it" with another app in front | Closes the app in front, not the mini window |
+| 14.5 | "close it" three times on a stack of three | One window each time, top first |
+| 14.6 | "close Orbit Player" under another app; when it is not open | Closes it; nothing else closes. Fixed: names with "player" (Media Player, VLC media player) went to the AI as "close the video player" |
+| 14.7 | "close Quill Sketch and Orbit Player" | Both, no AI. Fixed: went to the AI |
+| 14.8 | "quit Zeta Notes" with 2 windows | Both its windows, others stay |
+| 14.9 | Unsaved changes: "close it" | The app's "Save changes?" stays up for you; never answered "Don't Save" |
+| 14.10 | An app that ignores closing (busy) | Not killed, no hang (under 1 s) |
+| 14.11 | Minimize two then "undo the last two things"; maximize then restore; snap left; minimize then "bring it back" | All as asked |
+| 14.12 | Close then "open it again"; open 2 apps, close both, "undo the last two things"; open then "undo"; close, undo, redo | Reopened by really starting the app again; undo of an open closes it |
+| 14.13 | 8 requests in a row across 3 apps | Right end state, about 6 s in all |
+| 14.14 | AI: "open Zeta Notes and write milk, eggs and bread"; "write hello in Zeta Notes, then switch to Quill Sketch and write world" with both open; write in the app under another one; undo what the AI typed | 16/16 (4 rounds). Fixed: with the app already open, the AI's "open the app" started a second copy and typed there; in apps whose text cannot be read, the AI typed the same text 2-3 times; the AI said "done" after the first part of a two-part sentence |
+| 14.15 | AI: "click Hidden Item under More options" (a menu that opens first) | Fixed: the AI opened the menu and said "done" without clicking the item (1 in 3); it is now sent back to click it. 12/12 |
+
 ## Known limits
 
-- Website tasks with several steps work but are often slow (5-20 s): the AI sometimes adds a check
-  that cannot pass and plans again. Booking sites with seat maps drawn as pictures still need screenshots.
+- Website tasks with several steps work but can be slow (3-17 s): the AI sometimes adds a check
+  that cannot pass and plans again, and about 1 run in 12 does the task and then reports that it
+  failed.
+- An open dropdown or menu closes when another window takes the focus (a notification, a click
+  elsewhere). Then the AI does not see its items and tries again or stops. Booking sites with seat maps drawn as pictures still need screenshots.
 - Undo knows what bungeejump did, not what you did by hand. Undoing an AI change (typing, a setting)
   relies on the app's own ctrl+z.
 - Screen context can also tip a noisy, unclear sentence the wrong way: in 1 of 114 clips (a noisy
@@ -239,6 +267,9 @@ ran as a request. Now:
 
 - Speaking much more quietly than a video playing on the speakers can get your sentence taken for
   the video. Turn it down, use headphones, or hold the talk key (held speech is always heard).
+- Sequence tests use fake apps, not your real ones (opening and closing your own apps in a test
+  could hit your work). Real apps that ask questions on start (sign-in, updates, "restore tabs?")
+  are not covered.
 - Real speech from other people in the room ("let's go") is still speech; hands-free acts on it if
   it is a clear command. Use the wake word or the talk key in a busy room.
 - Very noisy rooms or mumbled brand names can still be misheard. Those sentences are marked unsure,
