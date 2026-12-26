@@ -1,0 +1,101 @@
+# Builds the portable Windows zip (CPU speech, any PC) on a clean machine and checks it.
+# It only uploads a build artifact; publishing the release is a separate, manual step.
+name: Windows release build
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/windows-release]
+permissions:
+  contents: read
+env:
+  SOURCE: a10e20f
+  CMAKE: C:\Program Files\CMake\bin\cmake.exe
+  LIBCLANG_PATH: C:\Program Files\LLVM\bin
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: windows-hardening, fetch-depth: 50 }
+      - run: git checkout $env:SOURCE
+      - run: rustup update stable --no-self-update && rustc --version
+      - run: cargo test --release --no-default-features -p bj-exec -p bj-gui -p bj-platform -p bj-voice -p bj-brain -p bj-world --target-dir target\cpu
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: windows-hardening, fetch-depth: 50 }
+      - run: git checkout $env:SOURCE
+      - run: rustup update stable --no-self-update && rustc --version
+      - name: Speech models
+        run: |
+          New-Item -ItemType Directory -Force models | Out-Null
+          curl.exe -fL --retry 3 -o models\ggml-base.en.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+          curl.exe -fL --retry 3 -o models\ggml-silero-v5.1.2.bin https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin
+          Get-FileHash models\* | Format-List
+      - name: Build and stage
+        run: .\scripts\package.ps1 -Cpu -NoZip
+      - name: Add the Microsoft runtime, list imports
+        run: |
+          $stage = (Get-ChildItem dist -Directory | Select-Object -First 1).FullName
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory | Where-Object Name -match '^\d+\.\d+\.\d+$' | Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          $have = @{}
+          $queue = [System.Collections.Queue]@(Get-ChildItem $stage -Filter *.exe | ForEach-Object FullName)
+          while ($queue.Count) {
+            $f = $queue.Dequeue()
+            foreach ($d in (& $dumpbin /nologo /dependents $f | Select-String '^\s+(\S+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value })) {
+              if ($have[$d]) { continue }; $have[$d] = $true
+              $r = Get-ChildItem "$($redist.FullName)\x64\Microsoft.VC*" -Recurse -Filter $d | Select-Object -First 1
+              if ($r) { Copy-Item $r.FullName $stage; $queue.Enqueue($r.FullName); "bundled  $d" }
+              elseif ($d -match '^(vc|msvc|concrt|vcomp)') { throw "runtime DLL not found: $d" }
+              else { "windows  $d" }
+            }
+          }
+      - name: Smoke test from a folder outside the repo
+        run: |
+          $stage = (Get-ChildItem dist -Directory | Select-Object -First 1).FullName
+          $t = "$env:RUNNER_TEMP\unzipped"; Copy-Item $stage $t -Recurse; Set-Location $t
+          .\bj.exe --version; if ($LASTEXITCODE) { throw "bj --version failed" }
+          .\bj.exe parse "open Gmail in Chrome"; if ($LASTEXITCODE) { throw "bj parse failed" }
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, 'Sixteen', 'Mono')
+          $s.SetOutputToWaveFile("$t\clip.wav", $fmt); $s.Speak("Set the volume to thirty."); $s.Dispose()
+          $p = Start-Process .\bj.exe -ArgumentList 'listen','--file','clip.wav','--dry','--no-speak' -NoNewWindow -PassThru -RedirectStandardOutput o.txt -RedirectStandardError e.txt
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); "listen timed out" }
+          Get-Content o.txt, e.txt
+          if (-not (Select-String -Path o.txt, e.txt -Pattern 'volume' -Quiet)) { throw "speech test did not hear the sentence" }
+      - name: Try the window (informational, this machine has no GPU)
+        continue-on-error: true
+        run: |
+          Set-Location "$env:RUNNER_TEMP\unzipped"
+          $p = Start-Process .\bungeejump.exe -ArgumentList '--window','--demo' -PassThru
+          Start-Sleep 12
+          "still running: $(-not $p.HasExited)  exit: $($p.ExitCode)"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $m = New-Object Drawing.Bitmap $b.Width, $b.Height
+          [Drawing.Graphics]::FromImage($m).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); $m.Save("$env:RUNNER_TEMP\screen.png")
+          Get-ChildItem "$env:LOCALAPPDATA\bungeejump" -Recurse -Filter *.log -ErrorAction SilentlyContinue | Get-Content
+          Get-Process bungeejump -ErrorAction SilentlyContinue | Stop-Process -Force
+      - name: Checksums and zip
+        run: |
+          $stage = (Get-ChildItem dist -Directory | Select-Object -First 1).FullName
+          Remove-Item "$stage\SHA256SUMS.txt", "$stage\TESTING.md" -ErrorAction SilentlyContinue
+          $name = "BungeeJump-Windows-0.1.0"
+          Get-ChildItem $stage -Recurse -File | Sort-Object FullName | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.FullName.Substring($stage.Length + 1).Replace('\', '/') } | Set-Content -Encoding ascii "$env:RUNNER_TEMP\sums.txt"
+          Move-Item "$env:RUNNER_TEMP\sums.txt" "$stage\SHA256SUMS.txt"
+          New-Item -ItemType Directory out | Out-Null; Move-Item $stage "out\$name"
+          Compress-Archive -Path "out\$name" -DestinationPath "$name.zip"
+          (Get-FileHash "$name.zip").Hash; (Get-Item "$name.zip").Length
+      - uses: actions/upload-artifact@v4
+        with: { name: windows-zip, path: "BungeeJump-Windows-*.zip", compression-level: 0, retention-days: 7 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: screen, path: "${{ runner.temp }}/screen.png", if-no-files-found: ignore, retention-days: 7 }
