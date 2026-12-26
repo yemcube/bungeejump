@@ -1,5 +1,9 @@
 # bungeejump
 
+**[Download for Windows](https://github.com/yemcube/bungeejump/releases/latest)** (64-bit, no graphics card needed): unzip it and
+open `bungeejump.exe`. It isn't signed yet, so Windows may show a warning first. Setup steps:
+[yemcube.tech/bungeejump](https://yemcube.tech/bungeejump). To build it yourself, see [Build](#build).
+
 Low-latency desktop control agent for Windows and macOS. It reads the accessibility tree (no
 screenshots on the fast path), plans with a fast text model, and executes **action programs**: many steps per
 model call, each with an expectation the runtime verifies. Simple commands skip the model entirely.
@@ -294,4 +298,4 @@ bj listen --cpu                # force CPU decoding
 `bench/` holds the suite (`suite/`), injection set (`injection/`), kill-latency and snapshot-timing tests,
 `bench.py` (driven by `bj bench`), spikes and results. `packaging/macos/` builds the macOS app bundle.
 
-License: Apache-2.0.
+License: [Apache-2.0](LICENSE).
