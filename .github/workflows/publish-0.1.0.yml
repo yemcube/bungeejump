@@ -1,0 +1,21 @@
+# One-off: attaches the zip that was built and tested in run 51949281783 to a draft v0.1.0 release.
+# It refuses anything whose checksum differs from the tested file.
+name: Publish 0.1.0 (draft)
+on:
+  push:
+    branches: [ci/windows-release]
+    paths: [.github/workflows/publish-0.1.0.yml]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: gh run download 51949281783 -n windows-zip
+      - run: echo "dd107b8cc53e17822a88111a94d68fb5db33873d6f5975bb6f50ec0ee21f4da3  BungeeJump-Windows-0.1.0.zip" | sha256sum -c -
+      - run: gh release create v0.1.0 BungeeJump-Windows-0.1.0.zip --draft --target a10e20fba1b029633c5510be009b2a798d01f771 --title "BungeeJump 0.1.0 for Windows" --notes-file .github/release-notes-0.1.0.md

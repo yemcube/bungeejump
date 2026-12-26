@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [ci/windows-release]
+    paths: [.github/workflows/windows-release.yml]
 permissions:
   contents: read
 env:
